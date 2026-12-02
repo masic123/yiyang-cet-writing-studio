@@ -1,3 +1,9 @@
+import { isSupplementaryQuestion, type Question } from "./types";
+
+export function questionTitle(question: Question) {
+  return (isSupplementaryQuestion(question) ? question.topic : questionTitles[question.id]) || question.name;
+}
+
 // Short display titles; original questions remain unchanged.
 export const questionTitles: Record<number, string> = {
   "420150611": "现代生活方式的反思",

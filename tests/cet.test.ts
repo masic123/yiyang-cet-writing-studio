@@ -406,17 +406,11 @@ test("accounts are isolated; CSRF and optimistic draft conflicts are rejected", 
       ).status,
       409,
     );
-    assert.equal(
-      (
-        await e.request(
-          "/api/reviews",
-          "POST",
-          { input: input(), requestKey: crypto.randomUUID() },
-          a,
-        )
-      ).status,
-      503,
-    );
+    const fallback = await e.request("/api/reviews", "POST", { input: input(), requestKey: crypto.randomUUID() }, a);
+    assert.equal(fallback.status, 200);
+    const review = (await fallback.json()).review;
+    assert.equal(review.status, "failed");
+    assert.ok(Number.isInteger(review.provisionalScore));
   } finally {
     e.sql.close();
   }

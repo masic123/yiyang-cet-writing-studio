@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { sqliteDatabase } from "../server/database";
-import { answerCatalog, applyScoringAudit, bindAuditEvidence, requirementCatalog, scoringAuditMessages, scoringFingerprint, SCORING_VERSION } from "../src/lib/scoring-audit";
+import { answerCatalog, applyScoringAudit, bindAuditEvidence, requirementCatalog, ScoringAuditError, scoringAuditMessages, scoringFingerprint, SCORING_VERSION } from "../src/lib/scoring-audit";
 import { assessEssay, assessEssayForOwner, normalizeFeedback, rubric, assessmentMessages } from "../src/lib/reviewer";
-import { assessedWordCount, wordCount, type EssayInput, type Feedback, type Question } from "../src/lib/types";
+import { assessedWordCount, matchedPrescribedOpening, wordCount, type EssayInput, type Feedback, type Question } from "../src/lib/types";
 import { attachTargetCoaching } from "../src/lib/target-coaching";
 
 test("given opening sentences are protected and explicit excluded words are counted correctly", () => {
@@ -45,8 +45,67 @@ test("answer IDs bind to the correct side and cannot fabricate a quotation", () 
   assert.equal(bound.original.strengths[0].quote, answerCatalog(essay, "A")[0].quote);
   assert.deepEqual(bound.original.taskChecks[0].evidence, assessment().taskChecks[0].evidence);
   assert.equal(applyScoringAudit(raw, input(), q, candidate()).holisticScore, 14);
-  raw.original.strengths[0].quoteId = "b0";
+  raw.original.strengths[0].quoteId = " B 0 ";
+  raw.original.strengths[0].quote = bound.original.strengths[0].quote;
   assert.throws(() => applyScoringAudit(raw, input(), q, candidate()), /对应答卷目录/);
+});
+
+test("formatted IDs and unique verbatim catalog entries bind without changing the evidence or grade", () => {
+  const raw = audit() as any;
+  const revision = candidate();
+  const [a0, a1, a2] = answerCatalog(essay, "A");
+  const [b0, , b2] = answerCatalog(revision.improvedEssay, "B");
+  const [requirement] = requirementCatalog(input(), q);
+  raw.original.holisticScore = " 14 ";
+  raw.correctionDecisions[0].index = "0";
+  raw.original.strengths = [{ quoteId: " A 0 ", quote: "A conflicting quotation.", reason: "说明与作答相关的实际优点。" }];
+  Object.assign(raw.original.taskChecks[0], { requirementId: "r99", requirement: requirement.quote, evidenceIds: [" A 1 ", "a99"], evidence: ["Another conflicting quotation.", a2.quote], reason: raw.original.taskChecks[0].explanation, explanation: undefined });
+  raw.revision.strengths[0].quoteId = b0.quote;
+  Object.assign(raw.revision.taskChecks[0], { requirementId: " R 0 ", evidenceIds: " B2 " });
+
+  const result = applyScoringAudit(raw, input(), q, revision);
+  assert.equal(result.holisticScore, 14);
+  assert.ok(result.strengths[0].startsWith(a0.quote));
+  assert.equal(result.advancedSuggestions?.length, 1);
+  assert.equal(result.scoringEvidence?.taskChecks[0].requirement, requirement.quote);
+  assert.deepEqual(result.scoringEvidence?.taskChecks[0].evidence, [a1.quote, a2.quote]);
+  assert.deepEqual(result.revisionAssessment?.scoringEvidence?.taskChecks[0].evidence, [b2.quote]);
+
+  raw.original.taskChecks[0].evidence[1] = "Words the student never wrote.";
+  assert.throws(() => applyScoringAudit(raw, input(), q, revision), /对应答卷目录/);
+});
+
+test("independent reference lookup can inspect a finding with an unavailable requirement without accepting it", () => {
+  const raw = audit() as any;
+  raw.original.findings = [{ kind: "task", severity: "minor", requirementId: "r999", originalId: "", replacement: "", explanation: "仍须核对这一条是否来自题面。" }];
+  assert.throws(() => applyScoringAudit(raw, input(), q, candidate()), /题面引用编号不在目录/);
+
+  const options = { omitRevision: true, allowUnresolvedFindingRequirements: true };
+  const bound = bindAuditEvidence(raw, input(), q, candidate(), options) as any;
+  assert.equal(bound.original.findings[0].requirement, "");
+  assert.equal(bound.original.findings[0].reason, raw.original.findings[0].explanation);
+  raw.original.findings[0].originalId = "b0";
+  assert.throws(() => bindAuditEvidence(raw, input(), q, candidate(), options), /对应答卷目录/);
+  raw.original.findings[0].originalId = "";
+  raw.original.taskChecks[0].requirementId = "r999";
+  assert.throws(() => bindAuditEvidence(raw, input(), q, candidate(), options), /题面引用编号不在目录/);
+});
+
+test("ambiguous literal evidence and non-integer score strings still fail review", () => {
+  const raw = audit() as any;
+  const [first] = answerCatalog(essay, "A");
+  raw.original.strengths[0].quoteId = "a999";
+  const repeated = { ...input(), essay: `${essay} ${first.quote}` };
+  assert.throws(() => applyScoringAudit(raw, repeated, q, candidate()), /对应答卷目录/);
+
+  for (const score of ["13.5", "14.0", "13–15", "14/15", "16", ""]) {
+    const invalid = audit() as any;
+    invalid.original.holisticScore = score;
+    assert.throws(() => applyScoringAudit(invalid, input(), q, candidate()), /original\.holisticScore/);
+  }
+  const unsupported = audit() as any;
+  unsupported.original.holisticScore = "11";
+  assert.throws(() => applyScoringAudit(unsupported, input(), q, candidate()), /没有可核实的实质问题/);
 });
 
 test("a completely off-topic classification cannot coexist with a basically on-topic score", () => {
@@ -64,19 +123,88 @@ test("a copied-opening grammar error can also support its task check without dup
   assert.doesNotThrow(() => applyScoringAudit(raw, input(), q, candidate()));
 });
 
-test("a miscopied prescribed opening cannot be excused as verbatim source text", () => {
+test("a genuine difference in the prescribed opening is recorded even if the model misses it", () => {
   const given = "Research helps students apply what they learn.";
   const changed = given.replace("helps", "help");
   const question = { ...q, stem: 'Write an essay that begins with the sentence "' + given + '". Discuss the necessity and practicality of a research project in 40 to 180 words.' };
   const i = { ...input(), essay: essay.replace(given, changed) };
   const c = { ...candidate(), improvedEssay: essay, corrections: [] };
   const a = { ...assessment(i.essay), taskChecks: [{ requirement: "necessity and practicality", status: "met", evidence: [i.essay], explanation: "正文内容有对应证据。" }] };
-  assert.throws(() => applyScoringAudit({ original: a, revision: assessment(), correctionDecisions: [] }, i, question, c), /首句未准确照抄/);
+  const report = applyScoringAudit({ original: a, revision: assessment(), correctionDecisions: [] }, i, question, c);
+  assert.match(report.scoringEvidence!.findings.find(finding => finding.kind === "task")!.reason, /未按题面原样抄写指定首句/);
+  assert.deepEqual(report.revisionAssessment!.scoringEvidence!.findings, []);
   a.findings = [{ kind: "grammar", severity: "minor", original: changed, replacement: given, requirement: "", reason: "单数主语Research的谓语应为helps；题面给的是helps，考生抄成help，不属于题面原有的错误。" }];
   assert.doesNotThrow(() => applyScoringAudit({ original: a, revision: assessment(), correctionDecisions: [] }, i, question, c));
 });
 
-test("length repair actually replaces an incomplete candidate and refuses repeated failures", async () => {
+test("opening comparison ignores layout but preserves words, case and punctuation", () => {
+  const given = "In many schools,students choose a practical project.";
+  const copied = "In many schools, students\nchoose a practical project.";
+  const question = { ...q, stem: `Write an essay that begins with the sentence "${given}". Discuss the necessity and practicality, not including the sentence given in the word count.` };
+  const answer = `  ${copied}\n\n${essay}`;
+  assert.equal(matchedPrescribedOpening(answer, question), copied);
+  assert.equal(assessedWordCount(answer, question), wordCount(essay));
+  for (const changed of [copied.replace("choose", "chooses"), copied.replace("schools,", "schools;"), copied.replace("In many", "Inmany"), copied.replace("In many", "in many")]) {
+    const response = changed + "\n" + essay;
+    assert.equal(matchedPrescribedOpening(response, question), "");
+    assert.equal(assessedWordCount(response, question), wordCount(response));
+  }
+  assert.equal(matchedPrescribedOpening(essay + "\n" + copied, question), "");
+});
+
+test("smart apostrophes and fullwidth punctuation match the prescribed opening without ignoring a missing apostrophe", () => {
+  const given = "Discussing students' responsibilities, we should start from experience.";
+  const copied = "Discussing students’ responsibilities，we should start from experience.";
+  const question = { ...q, stem: `Begin with the sentence "${given}" (not including the sentence given).` };
+  assert.equal(matchedPrescribedOpening(copied + "\n" + essay, question), copied);
+  assert.equal(assessedWordCount(copied + "\n" + essay, question), wordCount(essay));
+  assert.equal(matchedPrescribedOpening(copied.replace("’", "") + "\n" + essay, question), "");
+  assert.equal(matchedPrescribedOpening(copied.replace("，", "；") + "\n" + essay, question), "");
+});
+
+test("typographic differences do not stop review and a real one-word overage is computed by the server", async () => {
+  const given = "In many schools,students choose a practical project.";
+  const copied = given.replace(",", ", ");
+  const original = `${copied}\n${essay}`;
+  const improved = original.replace("both useful", "useful");
+  const max = wordCount(improved);
+  const lengthRequirement = `40 to ${max} words`;
+  const question = { ...q, stem: `Write an essay that begins with the sentence "${given}". Discuss the necessity and practicality of a research project in ${lengthRequirement}.`, wordLimit: { min: 40, max } };
+  const submission = { ...input(), essay: original };
+  const edited = { ...candidate(), improvedEssay: improved, corrections: [] };
+  const raw = { original: assessment(original), revision: assessment(improved), correctionDecisions: [] };
+  const local = applyScoringAudit(raw, submission, question, edited);
+  assert.match(local.scoringEvidence!.findings[0].reason, /多 1 词/);
+  const falseOpeningError = structuredClone(raw);
+  falseOpeningError.original.findings.push({ kind: "grammar", severity: "minor", original: copied, replacement: given, requirement: "", reason: "将题给首句误判为语法错误。" });
+  assert.throws(() => applyScoringAudit(falseOpeningError, submission, question, edited), /把按要求抄写的指定首句/);
+  const calls: string[] = [];
+  const result = await assessEssay(submission, question, { DEEPSEEK_API_KEY: "synthetic-test" }, undefined, async (_url, init) => {
+    const payload = JSON.parse(JSON.parse(String(init?.body)).messages[1].content);
+    if (payload.claims) {
+      calls.push("claims");
+      assert.deepEqual(payload.writingFactsOriginal, { openingCopied: true, wordLimitStatus: "above" });
+      return checkedClaims(init)!;
+    }
+    if (payload.answerA) {
+      calls.push("audit");
+      assert.equal(payload.wordsA, max + 1);
+      assert.deepEqual(payload.writingFactsA, { openingCopied: true, wordLimitStatus: "above" });
+      assert.deepEqual(payload.writingFactsB, { openingCopied: true, wordLimitStatus: "within" });
+      return completion(raw);
+    }
+    calls.push("editing");
+    assert.equal(payload.writingFacts.openingCopied, true);
+    return completion(edited);
+  });
+  assert.deepEqual(calls, ["editing", "audit", "claims"]);
+  assert.equal(result.holisticScore, 14);
+  assert.deepEqual(result.scoringEvidence?.findings.map(finding => finding.kind), ["length"]);
+  assert.equal(result.revisionAssessment?.status, "checked");
+  assert.ok(!result.scoringEvidence?.findings.some(finding => finding.kind === "task"));
+});
+
+test("length repair replaces a short revision and repeated failure hands off to a blind original-only audit", async () => {
   let calls = 0;
   const f = await assessEssay(input(), q, { DEEPSEEK_API_KEY: "synthetic-test" }, undefined, async (_url, init) => {
     const checked = checkedClaims(init); if (checked) return checked;
@@ -86,11 +214,21 @@ test("length repair actually replaces an incomplete candidate and refuses repeat
   assert.equal(calls, 3);
   assert.ok(assessedWordCount(f.improvedEssay, q) >= q.wordLimit!.min);
   calls = 0;
-  await assert.rejects(assessEssay(input(), q, { DEEPSEEK_API_KEY: "synthetic-test" }, undefined, async () => {
+  const fallback = await assessEssay(input(), q, { DEEPSEEK_API_KEY: "synthetic-test" }, undefined, async (_url, init) => {
+    const checked = checkedClaims(init); if (checked) return checked;
+    const payload = JSON.parse(JSON.parse(String(init?.body)).messages[1].content);
     calls++;
+    if (payload.answerA) {
+      assert.equal(payload.answerB, undefined);
+      assert.equal(payload.proposedEdits, undefined);
+      return completion({ original: assessment() });
+    }
     return completion(calls === 1 ? { ...candidate(), improvedEssay: "This is a very short answer about research." } : { improvedEssay: "This answer about research is still too short." });
-  }), /仍不符合题面词数/);
-  assert.equal(calls, 4);
+  });
+  assert.equal(calls, 5);
+  assert.equal(fallback.holisticScore, 14);
+  assert.equal(fallback.improvedEssay, "");
+  assert.equal(fallback.revisionAssessment?.status, "unverified");
 });
 
 test("a focused claim check rejects a false accusation before a score can be returned", async () => {
@@ -126,6 +264,41 @@ test("claim verification distinguishes optional edits from supported task and re
   assert.equal(result.holisticScore, 14);
 });
 
+test("a blind recovery can omit an optional criticism only when the verifier independently supports the remaining score", async () => {
+  const raw = audit(14);
+  raw.original.findings = [{ kind: "grammar", severity: "minor", original: optional.original, replacement: optional.replacement, requirement: "", reason: "把一般现在时错误标成必须使用will。" }];
+  async function grade(status: "supported" | "unsupported", rejectTask = false) {
+    return assessEssay(input(), q, { DEEPSEEK_API_KEY: "synthetic-test" }, undefined, async (_url, init) => {
+      const data = JSON.parse(JSON.parse(String(init?.body)).messages[1].content);
+      if (data.scoreRecheck) {
+        assert.equal(status, "unsupported");
+        assert.equal(data.answer, essay);
+        assert.deepEqual(data.verifiedEvidence.findings, []);
+        return data.scoreRecheck === "second"
+          ? completion({ holisticScore: 13, reason: "独立比较答卷表现与档次标准后给出另一分值。" })
+          : completion({ choice: "neither", reason: "已有证据无法确认两份评分中的任意一个。" });
+      }
+      if (!data.claims) {
+        assert.equal(data.answerB, undefined);
+        assert.equal(data.proposedEdits, undefined);
+        return completion(raw);
+      }
+      assert.equal(data.checkProposedOriginalScore, 14);
+      return completion({
+        originalScoreVerdict: { status, reason: "按能够保留的有效证据独立判断整体档次。" },
+        decisions: data.claims.map((claim: { id: string; claimType: string }) => ({ id: claim.id, verdict: claim.claimType === "finding" ? "optional" : rejectTask && claim.claimType === "taskCheck" ? "invalid" : "valid", reason: "检查该项陈述在合成用例中是否成立。" })),
+      });
+    }, undefined, 1);
+  }
+  const result = await grade("supported");
+  assert.equal(result.holisticScore, 14);
+  assert.deepEqual(result.corrections, []);
+  assert.deepEqual(result.scoringEvidence?.findings, []);
+  assert.equal(result.revisionAssessment?.status, "unverified");
+  await assert.rejects(grade("unsupported"), (error: unknown) => error instanceof ScoringAuditError);
+  await assert.rejects(grade("supported", true), /未经证实/);
+});
+
 test("an optional verdict for task status is rejected rather than silently accepted", async () => {
   let checks = 0;
   await assert.rejects(assessEssay(input(), q, { DEEPSEEK_API_KEY: "synthetic-test" }, undefined, async (_url, init) => {
@@ -136,7 +309,7 @@ test("an optional verdict for task status is rejected rather than silently accep
     }
     return completion(payload.answerA ? audit() : candidate());
   }), /错误核验未完成/);
-  assert.equal(checks, 3);
+  assert.equal(checks, 5);
 });
 
 test("blind audit and generation omit target, prior grades, titles and fixed example scores", () => {
@@ -176,8 +349,7 @@ test("audit rejects fabricated evidence and publishes only verified problems in 
   assert.throws(() => applyScoringAudit(optionalFinding, input(), q, candidate()), /可选润色/);
 });
 
-test("word-count and translation-coverage omissions cannot pass a clean audit", () => {
-  assert.throws(() => applyScoringAudit(audit(), input(), { ...q, wordLimit: { min: 100, max: 180 } }, candidate()), /没有词数问题记录/);
+test("translation coverage omissions cannot pass a clean audit", () => {
   const tq: Question = { ...q, task: "translation", stem: "Translate.", sourceText: "研究帮助学生应用知识。教师可以指导初学者。", wordLimit: null };
   const raw = audit() as any;
   raw.original.taskChecks = [{ requirementId: "r0", status: "met", evidence: ["Research helps students apply what they learn."], explanation: "原文信息有对应表达。" }];
@@ -197,6 +369,7 @@ test("an unchanged revision uses the exact same audited assessment", () => {
 test("a major omission and a high-band completeness claim cannot coexist", () => {
   const raw = audit();
   raw.original.taskChecks[0].status = "missing";
+  raw.original.taskChecks[0].evidence = [];
   raw.original.findings = [{ kind: "task", severity: "major", original: "", replacement: "Explain why this is practical.", requirement: "necessity and practicality", reason: "任务中的实际可行性要求完全没有完成，属于实质内容缺失。" }];
   assert.throws(() => applyScoringAudit(raw, input(), q, candidate()), /仍按准确完整的高档/);
 });
@@ -249,7 +422,7 @@ test("provider uses a separate blind audit and never falls back to an inconsiste
   assert.ok(feedback.assessmentFingerprint);
   let calls = 0;
   await assert.rejects(assessEssay(input(), q, { DEEPSEEK_API_KEY: "synthetic-test" }, undefined, async (_url, init) => checkedClaims(init) || completion(++calls === 1 ? candidate() : audit(11))), /未经核实的分数/);
-  assert.equal(calls, 4);
+  assert.equal(calls, 6);
 });
 
 test("saved assessments are reused only for the current owner, model, version and exact task-answer fingerprint", async () => {

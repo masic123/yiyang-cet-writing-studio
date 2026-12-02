@@ -21,7 +21,7 @@ export default function MobileNavigation<T extends string>({ items, view, onNavi
       </button>)}
       <button type="button" aria-label="更多功能" aria-haspopup="dialog" aria-expanded={open} className={extra.some(item => item.id === selected) ? "active" : ""} onClick={() => onOpenChange(true)}><List size={21} /><span>更多</span></button>
     </nav>
-    <Modal open={open} onOpenChange={onOpenChange} title="更多功能">
+    <Modal open={open} onOpenChange={onOpenChange} title="更多功能" mobileSheet>
       <div className="mobile-menu-content">
         <div className="mobile-menu-links">
           {extra.map(item => <button key={item.id} type="button" aria-current={selected === item.id ? "page" : undefined} onClick={() => navigate(item.id)}><item.icon size={22} /><span>{item.label}</span></button>)}

@@ -2,8 +2,8 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { sqliteDatabase } from "../server/database";
 import * as http from "../src/lib/http";
-import { applyScoringAudit, SCORING_VERSION, scoringFingerprint } from "../src/lib/scoring-audit";
-import { assessEssay, assessEssayForOwner } from "../src/lib/reviewer";
+import { applyScoringAudit, ScoringAuditError, SCORING_VERSION, scoringFingerprint } from "../src/lib/scoring-audit";
+import { assessEssay, assessEssayForOwner, retryEssayRevision } from "../src/lib/reviewer";
 import type { EssayInput, Feedback, Question } from "../src/lib/types";
 
 // These are synthetic answers and model responses. No network, real user work,
@@ -64,7 +64,7 @@ function syntheticProvider(options: {
   claimDecisions?: (decisions: { id: string; verdict: string; reason: string }[]) => unknown;
   editing?: unknown;
 } = {}) {
-  const trace = { editingCalls: 0, auditCalls: 0, claimCalls: 0, claims: [] as Claim[][] };
+  const trace = { editingCalls: 0, auditCalls: 0, originalOnlyCalls: 0, claimCalls: 0, claims: [] as Claim[][] };
   const fetch: typeof globalThis.fetch = async (_url, init) => {
     const messages = JSON.parse(String(init?.body)).messages;
     const data = JSON.parse(messages[1].content);
@@ -82,6 +82,7 @@ function syntheticProvider(options: {
     }
     if (typeof data.answerA === "string") {
       trace.auditCalls++;
+      if (!("answerB" in data)) trace.originalOnlyCalls++;
       const failure = options.auditFailureForAttempt?.(trace.auditCalls);
       if (failure === "timeout") throw new Error("synthetic provider connection timed out");
       if (failure === "invalid_json") return Response.json({ choices: [{ finish_reason: "stop", message: { content: "{" } }] });
@@ -158,7 +159,8 @@ test("a new original-score contradiction invalidates fallback before a subsequen
     assessEssay(input, question, env, undefined, provider.fetch),
     (error: unknown) => error instanceof http.HttpError,
   );
-  assert.equal(provider.trace.auditCalls, 3);
+  assert.equal(provider.trace.auditCalls, 5);
+  assert.equal(provider.trace.originalOnlyCalls, 2);
   assert.ok(provider.trace.claimCalls > 0, "the first original was verified before the later contradiction");
 });
 
@@ -178,14 +180,14 @@ function needsWorkAudit() {
 }
 
 for (const failure of ["timeout", "invalid_json"] as const) {
-  test(`a ${failure} in optional revision editing keeps the complete report that was already verified`, async () => {
+  test(`an optional ${failure} is avoided by leaving further rewriting to the background worker`, async () => {
     const provider = syntheticProvider({
       editing: { ...candidate(), improvedEssay: needsWorkEssay },
       auditForAttempt: () => needsWorkAudit(),
       editingFailureForAttempt: attempt => attempt === 2 ? failure : undefined,
     });
     const feedback = await assessEssay(input, question, env, undefined, provider.fetch);
-    assert.equal(provider.trace.editingCalls, 2);
+    assert.equal(provider.trace.editingCalls, 1);
     assert.equal(provider.trace.auditCalls, 1);
     assert.equal(feedback.holisticScore, 11);
     assert.deepEqual(feedback.scoringEvidence?.findings, [grammarFinding]);
@@ -201,7 +203,7 @@ for (const failure of ["timeout", "invalid_json"] as const) {
   });
 }
 
-test("a new revision is committed together with its audit, so its timeout cannot mix old evidence with new text", async () => {
+test("a pending revision is not regenerated with the original grade in the same scoring request", async () => {
   const provider = syntheticProvider({
     editingForAttempt: attempt => attempt === 1
       ? { ...candidate(), improvedEssay: needsWorkEssay }
@@ -213,8 +215,8 @@ test("a new revision is committed together with its audit, so its timeout cannot
     auditFailureForAttempt: attempt => attempt === 2 ? "timeout" : undefined,
   });
   const feedback = await assessEssay(input, question, env, undefined, provider.fetch);
-  assert.equal(provider.trace.editingCalls, 2);
-  assert.equal(provider.trace.auditCalls, 2);
+  assert.equal(provider.trace.editingCalls, 1);
+  assert.equal(provider.trace.auditCalls, 1);
   assert.equal(feedback.holisticScore, 11);
   assert.equal(feedback.improvedEssay, needsWorkEssay);
   assert.equal(feedback.revisionAssessment?.status, "needs_work");
@@ -240,7 +242,8 @@ test("an unsupported low original score still fails local validation before any 
     assessEssay(input, question, env, undefined, provider.fetch),
     (error: unknown) => error instanceof http.HttpError && error.code === "SCORING_INCONSISTENT",
   );
-  assert.equal(provider.trace.auditCalls, 3);
+  assert.equal(provider.trace.auditCalls, 5);
+  assert.equal(provider.trace.originalOnlyCalls, 2);
   assert.equal(provider.trace.claimCalls, 0);
 });
 
@@ -262,7 +265,8 @@ test("revision fallback cannot bypass an independently rejected accusation about
     assessEssay(input, question, env, undefined, provider.fetch),
     (error: unknown) => error instanceof http.HttpError && error.code === "SCORING_INCONSISTENT",
   );
-  assert.equal(provider.trace.auditCalls, 3);
+  assert.equal(provider.trace.auditCalls, 5);
+  assert.equal(provider.trace.originalOnlyCalls, 2);
   assert.ok(provider.trace.claimCalls > 0);
 });
 
@@ -421,7 +425,195 @@ test("later rejected original claims invalidate recovery even when the revision 
     auditFailureForAttempt: attempt => attempt === 3 ? "timeout" : undefined,
   });
   await assert.rejects(assessEssay(input, question, env, undefined, provider.fetch), (error: unknown) => error instanceof http.HttpError);
-  assert.equal(originalAudit, 2);
+  assert.equal(originalAudit, 4);
+});
+
+for (const failure of ["timeout", "invalid_json"] as const) {
+  test(`a ${failure} preparing a revision still returns only the independently verified original`, async () => {
+    const provider = syntheticProvider({ editingFailureForAttempt: () => failure });
+    const feedback = await assessEssay(input, question, env, undefined, provider.fetch);
+    assert.equal(provider.trace.editingCalls, 1);
+    assert.equal(provider.trace.originalOnlyCalls, 1);
+    assert.ok(provider.trace.claims.flat().every(claim => claim.side === "original"));
+    assert.equal(feedback.holisticScore, 11);
+    assert.deepEqual(feedback.scoringEvidence?.findings, [grammarFinding]);
+    assert.equal(feedback.improvedEssay, "");
+    assert.equal(feedback.revisionAssessment?.status, "unverified");
+  });
+}
+
+test("unbound candidate suggestions are discarded without invalidating an otherwise verified original", async () => {
+  const provider = syntheticProvider({ auditForAttempt: () => ({ ...audit(14), correctionDecisions: [{ index: 99, classification: "optional", reason: "这不是服务端提交的候选改法。" }, null] }) });
+  const feedback = await assessEssay(input, question, env, undefined, provider.fetch);
+  assert.equal(feedback.holisticScore, 11);
+  assert.deepEqual(feedback.advancedSuggestions, []);
+  assert.equal(feedback.revisionAssessment?.status, "checked");
+  assert.equal(provider.trace.auditCalls, 1);
+});
+
+test("a background rewrite is generated anew and audited without access to the original score or target", async () => {
+  const original = await assessEssay(input, question, env, undefined, syntheticProvider().fetch);
+  const stages: string[] = [];
+  const result = await retryEssayRevision({ ...input, targetScore: 15 }, question, original, env, async (_url, init) => {
+    const request = JSON.parse(String(init?.body));
+    const payload = JSON.parse(request.messages[1].content);
+    assert.ok(!("targetScore" in payload) && !("holisticScore" in payload));
+    if (payload.claims) {
+      stages.push("verify");
+      assert.equal(payload.original, revision);
+      assert.equal(payload.revision, undefined);
+      return completion({ decisions: payload.claims.map((claim: Claim) => ({ id: claim.id, verdict: "valid", reason: "已对照合成答卷逐项核实。" })) });
+    }
+    if (payload.answerA) {
+      stages.push("audit");
+      assert.equal(payload.answerA, revision);
+      assert.equal(payload.answerB, undefined);
+      assert.equal(request.temperature, 0);
+      return completion({ original: assessment(revision, 14) });
+    }
+    stages.push("rewrite");
+    assert.equal(payload.essay, essay);
+    assert.ok(payload.verifiedOriginalIssues.length);
+    assert.ok(request.temperature > 0);
+    return completion({ improvedEssay: revision });
+  }, 2);
+  assert.deepEqual(stages, ["rewrite", "audit", "verify"]);
+  assert.ok("assessment" in result);
+  assert.equal(result.assessment.status, "checked");
+  assert.equal(result.assessment.holisticScore, 14);
+  assert.equal(original.holisticScore, 11);
+});
+
+test("a rewrite with an independently verified remaining error is not published", async () => {
+  const original = await assessEssay(input, question, env, undefined, syntheticProvider().fetch);
+  const result = await retryEssayRevision(input, question, original, env, async (_url, init) => {
+    const payload = JSON.parse(JSON.parse(String(init?.body)).messages[1].content);
+    if (payload.claims) return completion({ decisions: payload.claims.map((claim: Claim) => ({ id: claim.id, verdict: "valid", reason: "题面和答卷证实该错误及要点状态。" })) });
+    if (payload.answerA) return completion({ original: assessment(essay, 11, [grammarFinding]) });
+    return completion({ improvedEssay: essay });
+  }, 3);
+  assert.deepEqual(result, { issues: [grammarFinding.reason] });
+});
+
+test("a rewrite with an invented task requirement passes only after independent rejection and confirmation of its score", async () => {
+  const saved = await assessEssay(input, question, env, undefined, syntheticProvider().fetch);
+  const spuriousTask = { kind: "task", severity: "minor", original: "", replacement: "", reason: "模型误把额外的实例当成必须完成的要点。" };
+  for (const approved of [true, false]) {
+    let citations = 0;
+    let claims = 0;
+    const fetchRevision: typeof globalThis.fetch = async (_url, init) => {
+      const body = JSON.parse(String(init?.body));
+      const payload = JSON.parse(body.messages[1].content);
+      if (payload.proposals) {
+        citations++;
+        return completion({ references: payload.proposals.map((proposal: { id: string }) => ({ id: proposal.id, requirementId: null })) });
+      }
+      if (payload.claims) {
+        claims++;
+        assert.equal(payload.checkProposedOriginalScore, 14);
+        assert.ok(payload.claims.every((claim: Claim) => claim.claimType !== "finding"));
+        return completion({ originalScoreVerdict: { status: approved ? "supported" : "unsupported", reason: "核对真实的题面要求及合成稿，独立确认整体是否支持此分数。" }, decisions: payload.claims.map((claim: Claim) => ({ id: claim.id, verdict: "valid", reason: "该要求有具体作答支撑。" })) });
+      }
+      if (payload.answerA) return completion({ original: assessment(revision, 14, [spuriousTask as typeof grammarFinding]) });
+      return completion({ improvedEssay: revision });
+    };
+    const result = retryEssayRevision(input, question, saved, env, fetchRevision, 1);
+    if (approved) {
+      const reviewed = await result;
+      assert.ok("assessment" in reviewed);
+      assert.equal(reviewed.assessment.status, "checked");
+      assert.equal(citations, 1);
+      assert.equal(claims, 1);
+    } else {
+      await assert.rejects(result, /缺乏已核实的依据/);
+      assert.equal(citations, 2);
+      assert.equal(claims, 2);
+    }
+    assert.equal(saved.holisticScore, 11);
+  }
+});
+
+test("original recovery can drop a disproved task finding only after verifying the remaining evidence and score", async () => {
+  const submitted = { ...input, essay: revision };
+  const spuriousTask = { kind: "task", severity: "minor", original: "", replacement: "", requirement: "", requirementId: "r999", reason: "模型误把额外实例当成必须完成的要点。" } as typeof grammarFinding;
+  for (const verdict of ["supported", "unsupported", "missing"] as const) {
+    const stages: string[] = [];
+    const run = assessEssay(submitted, question, env, undefined, async (_url, init) => {
+      const payload = JSON.parse(JSON.parse(String(init?.body)).messages[1].content);
+      if (payload.proposals) {
+        stages.push("references");
+        assert.equal(payload.proposals.length, 1);
+        return completion({ references: [{ id: payload.proposals[0].id, requirementId: null }] });
+      }
+      if (payload.claims) {
+        stages.push("claims");
+        assert.equal(payload.checkProposedOriginalScore, 14);
+        assert.ok(payload.claims.every((claim: Claim) => claim.claimType !== "finding"));
+        return completion({
+          decisions: payload.claims.map((claim: Claim) => ({ id: claim.id, verdict: "valid", reason: "对照合成作答核验真实的题面要求。" })),
+          ...(verdict === "missing" ? {} : { originalScoreVerdict: { status: verdict, reason: "以实际的作答和题目要求判断整体档次。" } }),
+        });
+      }
+      if (payload.scoreRecheck) {
+        assert.equal(verdict, "unsupported");
+        assert.equal(payload.answer, submitted.essay);
+        assert.deepEqual(payload.verifiedEvidence.findings, []);
+        stages.push(payload.scoreRecheck);
+        return payload.scoreRecheck === "second"
+          ? completion({ holisticScore: 13, reason: "独立比较答卷表现与档次标准后给出另一分值。" })
+          : completion({ choice: "neither", reason: "已有证据无法确认两份评分中的任意一个。" });
+      }
+      if (payload.verifiedEvidence) {
+        stages.push("score");
+        assert.equal(payload.checkProposedOriginalScore, 14);
+        assert.equal(payload.answer, submitted.essay);
+        assert.deepEqual(payload.verifiedEvidence.findings, []);
+        return completion({ originalScoreVerdict: { status: "supported", reason: "核实后的要点和清晰表达支持该整体分数。" } });
+      }
+      stages.push("audit");
+      assert.equal(payload.answerA, submitted.essay);
+      assert.equal(payload.answerB, undefined);
+      return completion({ original: assessment(submitted.essay, 14, [spuriousTask]) });
+    }, undefined, 1);
+    if (verdict === "unsupported") {
+      await assert.rejects(run, (error: unknown) => error instanceof ScoringAuditError);
+      assert.deepEqual(stages, ["audit", "references", "claims", "second", "third"]);
+    } else {
+      const result = await run;
+      assert.equal(result.holisticScore, 14);
+      assert.deepEqual(result.scoringEvidence?.findings, []);
+      assert.equal(result.revisionAssessment?.status, "unverified");
+      assert.deepEqual(stages, verdict === "missing" ? ["audit", "references", "claims", "score"] : ["audit", "references", "claims"]);
+    }
+  }
+});
+
+test("missing score confirmation is requested separately using only disclosed evidence", async () => {
+  const saved = await assessEssay(input, question, env, undefined, syntheticProvider().fetch);
+  const bad = { kind: "clarity", severity: "minor", original: correctedOpening, replacement: opening, requirement: "", reason: "把本来正确的句子当成不清楚。" };
+  let separateChecks = 0;
+  const result = await retryEssayRevision(input, question, saved, env, async (_url, init) => {
+    const payload = JSON.parse(JSON.parse(String(init?.body)).messages[1].content);
+    if (payload.claims) {
+      return completion({ decisions: payload.claims.map((claim: Claim) => ({ id: claim.id, verdict: claim.claimType === "finding" ? "optional" : "valid", reason: "逐项核对该合成意见是否有据。" })) });
+    }
+    if (payload.verifiedEvidence) {
+      separateChecks++;
+      assert.deepEqual(payload.verifiedEvidence.findings, []);
+      assert.equal(payload.checkProposedOriginalScore, 14);
+      assert.equal(payload.answer, revision);
+      assert.equal(payload.targetScore, undefined);
+      assert.ok(!JSON.stringify(payload).includes(bad.reason));
+      return completion({ originalScoreVerdict: { status: "supported", reason: "答卷完整说明研究用处与做法，表达清楚，没有影响完成度的问题。" } });
+    }
+    if (payload.answerA) return completion({ original: assessment(revision, 14, [bad]) });
+    return completion({ improvedEssay: revision });
+  }, 3);
+  assert.equal(separateChecks, 1);
+  assert.ok("assessment" in result);
+  assert.equal(result.assessment.status, "checked");
+  assert.deepEqual(result.assessment.scoringEvidence?.findings, []);
+  assert.equal(saved.holisticScore, 11);
 });
 
 test("a partial optional improvement cannot replace an already complete verified report", async () => {

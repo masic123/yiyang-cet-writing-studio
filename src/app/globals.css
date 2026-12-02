@@ -1178,6 +1178,62 @@ textarea {
   height: 100%;
   background: var(--accent);
 }
+.review-question-line {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 0 12px;
+  padding: 0 24px 8px;
+  font-size: .8125rem;
+  line-height: 1.6;
+}
+.review-question-line p {
+  flex: 1 1 11rem;
+  overflow-wrap: anywhere;
+}
+.review-question-line p span {
+  color: var(--muted);
+  margin-inline-end: 6px;
+}
+.review-question-line .text-button {
+  min-height: 44px;
+  white-space: nowrap;
+}
+.bank-question-change {
+  margin-bottom: 16px;
+  padding: 4px 16px;
+  background: var(--surface-2);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+}
+.review-question-prompt {
+  margin: 16px 0;
+  padding: 14px 16px;
+  max-height: min(48vh, 24rem);
+  overflow: auto;
+  overscroll-behavior: contain;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--surface-2);
+  overflow-wrap: anywhere;
+}
+.review-question-prompt .question-stem {
+  margin: 8px 0 0;
+  white-space: pre-wrap;
+}
+.review-question-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.review-question-actions .button {
+  flex: 1 1 auto;
+}
+@media (max-width: 480px) {
+  .review-question-line { padding-inline: 16px; }
+  .review-question-actions .primary { flex-basis: 100%; }
+}
 .editor-actions {
   display: flex;
   align-items: center;

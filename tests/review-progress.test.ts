@@ -1,6 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { createReviewViewState, pollReview, reviewProgress } from "../src/lib/review-progress";
+import { createReviewViewState, pollReview, reviewIsUpdating, reviewProgress } from "../src/lib/review-progress";
+import type { Review } from "../src/lib/types";
 
 const flush = async () => { for (let n = 0; n < 8; n++) await Promise.resolve(); };
 
@@ -35,6 +36,49 @@ test("network failures back off, successful completion clears the notice and end
   t.mock.timers.tick(1); await flush(); assert.deepEqual(statuses, ["completed"]);
   assert.equal(notices.at(-1), "");
   t.mock.timers.tick(60000); await flush(); assert.equal(calls, 2); stop();
+});
+
+test("a completed original continues polling only while its verified rewrite is pending", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  let calls = 0;
+  const states: boolean[] = [];
+  const stop = pollReview({
+    read: async () => ({ status: "completed", revisionPending: ++calls < 3 }),
+    shouldContinue: review => review.revisionPending,
+    receive: review => states.push(review.revisionPending),
+    problem: () => {},
+  });
+  t.mock.timers.tick(250); await flush();
+  t.mock.timers.tick(4000); await flush();
+  t.mock.timers.tick(4000); await flush();
+  t.mock.timers.tick(60000); await flush();
+  assert.deepEqual(states, [true, true, false]);
+  stop();
+});
+
+test("an original keeps polling through scoring and provider balance recovery until a final result", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const results: Pick<Review, "status" | "recovery" | "feedback">[] = [
+    { status: "failed", feedback: null, recovery: { attempt: 1 } },
+    { status: "failed", feedback: null, recovery: { attempt: 2, reason: "provider_balance" } },
+    { status: "completed", feedback: null },
+  ];
+  const labels: string[] = [];
+  let calls = 0;
+  assert.equal(reviewIsUpdating(results[0]), true);
+  const stop = pollReview({
+    read: async () => results[calls++],
+    shouldContinue: reviewIsUpdating,
+    receive: review => labels.push(reviewProgress(review).label),
+    problem: () => {},
+  });
+  t.mock.timers.tick(250); await flush();
+  t.mock.timers.tick(4000); await flush();
+  t.mock.timers.tick(4000); await flush();
+  t.mock.timers.tick(60000); await flush();
+  assert.deepEqual(labels, ["自动复核中", "等待服务恢复", "已完成"]);
+  assert.equal(calls, 3);
+  stop();
 });
 
 test("expired sessions stop status queries and hidden pages use a slower interval", async (t) => {
@@ -86,6 +130,21 @@ test("synchronous history selection rejects a previous poll before React effect 
   view.block(pollA, scope);
   assert.equal(view.busy(scope), false);
   view.choose(scope, { id: "C", status: "failed" }); assert.equal(view.busy(scope), false);
+});
+
+test("reopening the same recovering report assigns a fresh polling token", () => {
+  const view = createReviewViewState();
+  const scope = "learner:1";
+  const recovering = { id: "A", status: "processing", recovery: { attempt: 1 } };
+  const ready = { id: "A", status: "completed" };
+  const originalToken = view.choose(scope, recovering);
+  const historyToken = view.choose(scope, recovering);
+  assert.notEqual(historyToken.epoch, originalToken.epoch);
+  assert.equal(view.accept(originalToken, ready, scope), false);
+  const reopenedToken = view.beginOpen(scope, recovering.id);
+  assert.equal(view.accept(reopenedToken, recovering, scope), true);
+  assert.equal(view.accept(historyToken, ready, scope), false);
+  assert.equal(view.accept(reopenedToken, ready, scope), true);
 });
 
 test("choosing a terminal history report cannot unlock a still submitting request or force late navigation", async () => {

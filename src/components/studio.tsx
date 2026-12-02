@@ -8,10 +8,11 @@ import OfficialGroup from "./official-group";
 import SentencePractice from "./sentence-practice";
 import ClientUpdateNotice from "./client-update-notice";
 import SiteAnnouncement from "./site-announcement";
+import SupportAuthor, { SupportSection } from "./support-author";
 import StudioMotion from "./studio-motion";
 import { useTargetPreference } from "@/lib/use-target-preference";
 import { useAuthSession } from "@/lib/use-auth-session";
-import { createReviewViewState, pollReview, reviewProgress } from "@/lib/review-progress";
+import { createReviewViewState, pollReview, reviewIsUpdating, type ReviewViewToken } from "@/lib/review-progress";
 import { createDraftSaveFlight, reconcileLocalDraftMeta, savedDraftSwitchStatus, type DraftSaveMeta } from "@/lib/draft-save-client";
 import {
   ArrowRight,
@@ -27,6 +28,7 @@ import {
   FileText,
   FloppyDisk,
   GraduationCap,
+  Heart,
   HouseLine,
   Info,
   NotePencil,
@@ -52,16 +54,19 @@ import type {
   Task,
 } from "@/lib/types";
 import { wordCount, levelLabel, taskLabel, isSupplementaryQuestion, questionSessionLabel } from "@/lib/types";
-import { api, ApiError, AuthDialog } from "./ui";
+import { questionTitle } from "@/lib/question-titles";
+import { api, ApiError, AuthDialog, Modal } from "./ui";
 import QuestionBank from "./question-bank";
-import Report, { downloadText } from "./report";
+import Report, { downloadText, ReviewHistoryStatus } from "./report";
 import SupplementaryResources, { type SupplementaryTab } from "./supplementary-resources";
 import AITeacher from "./ai-teacher";
 import MistakeNotebook from "./mistake-notebook";
 import CustomQuestionDialog from "./custom-question";
 import HandwrittenAnswerDialog from "./handwritten-answer";
 import { hasOutline } from "@/lib/outline";
-type View = "writer" | "bank" | "history" | "notebook" | "resources" | "teacher" | "report" | "sentences";
+type View = "writer" | "bank" | "history" | "notebook" | "resources" | "teacher" | "report" | "sentences" | "support";
+type CustomQuestionMode = "new" | "edit" | "replace";
+type QuestionCheck = { scope: string; input: EssayInput; question: Question; forSubmission: boolean };
 const fresh = (id: number, targetScore = 11): EssayInput => ({
   questionId: id,
   essay: "",
@@ -87,6 +92,7 @@ export default function Studio({
   const { user, setUser, authLoaded, authError, invitation, reconnect } = useAuthSession(api, "cet:session-expired");
   const [loginOpen, setLoginOpen] = useState(false);
   const [announcementOpen, setAnnouncementOpen] = useState(false);
+  const [supportOpen, setSupportOpen] = useState(false);
   useEffect(() => { if (user) setLoginOpen(false); }, [user?.id]);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [questions, setQuestions] = useState<Question[]>([initialQuestion]);
@@ -100,7 +106,9 @@ export default function Studio({
   const [reviews, setReviews] = useState<Review[]>([]);
   const [sentenceRevision, setSentenceRevision] = useState(0);
 
-  const [selectedReview, setSelectedReviewState] = useState<Review | null>(null);
+  const [reviewSelection, setReviewSelection] = useState<{ review: Review; token: ReviewViewToken } | null>(null);
+  const selectedReview = reviewSelection?.review ?? null;
+  const selectedReviewToken = reviewSelection?.token;
   const [saving, setSaving] = useState(false);
   const [reviewing, setReviewing] = useState(false);
   const [reviewConnectionNotice, setReviewConnectionNotice] = useState("");
@@ -110,9 +118,11 @@ export default function Studio({
   const [draftConflict, setDraftConflict] = useState<{ scope: string; message: string } | null>(null);
   const [configured, setConfigured] = useState<boolean | null>(null);
   const [importerAvailable, setImporterAvailable] = useState(false);
+  const [questionCheck, setQuestionCheck] = useState<QuestionCheck | null>(null);
+  const [questionReplacementScope, setQuestionReplacementScope] = useState<string | null>(null);
   const [customOpen, setCustomOpen] = useState(false);
   const [customKey, setCustomKey] = useState(0);
-  const [editingCustom, setEditingCustom] = useState(false);
+  const [customMode, setCustomMode] = useState<CustomQuestionMode>("new");
   const [answerGeneration, setAnswerGeneration] = useState(0);
   const [answerOpen, setAnswerOpen] = useState(false);
   const [answerBusy, setAnswerBusy] = useState(false);
@@ -202,8 +212,8 @@ export default function Studio({
   function currentReviewScope() { return `${ownerRef.current}:${generation.current}`; }
   function selectReview(review: Review | null) {
     const scope = currentReviewScope();
-    reviewView.current.choose(scope, review);
-    setSelectedReviewState(review);
+    const token = reviewView.current.choose(scope, review);
+    setReviewSelection(review ? { review, token } : null);
     setReviewConnectionNotice("");
     setReviewing(reviewView.current.busy(scope));
   }
@@ -216,6 +226,9 @@ export default function Studio({
     draftScope.current++;
     setDraftConflict(null);
     setSaving(false);
+    setQuestionCheck(null);
+    setQuestionReplacementScope(null);
+    setCustomOpen(false);
   }
   function draftSwitchSnapshot() { return { scope: currentDraftScope(), input: structuredClone(inputRef.current) }; }
   function canSwitchDraft(snapshot: ReturnType<typeof draftSwitchSnapshot>) {
@@ -226,18 +239,15 @@ export default function Studio({
   const requestRef = useRef<{ signature: string; key: string } | null>(null);
   const textImport = useRef<HTMLInputElement>(null);
   const editor = useRef<HTMLTextAreaElement>(null);
-  const selectedQuestion = useMemo<Question>(
-    () =>
-      input.questionId === null && !user
-        ? initialQuestion
-        : input.questionId === null
-        ? customAsQuestion(input)
-        : questions.find((q) => q.id === input.questionId) || initialQuestion,
-    [input.questionId, input.customQuestion, questions, initialQuestion, user],
+  const activeQuestion = useMemo(
+    () => resolvePracticeQuestion(input.questionId, user ? input.customQuestion : undefined, questions),
+    [input.questionId, input.customQuestion, questions, user],
   );
+  const selectedQuestion = activeQuestion || initialQuestion;
+  const replacingQuestion = questionReplacementScope === currentDraftScope();
   const words = user ? wordCount(input.essay) : 0;
   const practiceTitle = `${levelLabel(selectedQuestion.examType)}${taskLabel(selectedQuestion.task)}`;
-  const pageTitle = view === "writer" ? practiceTitle : ({ bank: "题库", history: "我的练习", notebook: "错题本", resources: "补充资料", teacher: "AI 老师", report: "批改报告", sentences: "逐句精翻" }[view]);
+  const pageTitle = view === "writer" ? practiceTitle : ({ bank: "题库", history: "我的练习", notebook: "错题本", resources: "补充资料", teacher: "AI 老师", report: "批改报告", sentences: "逐句精翻", support: "赞赏区" }[view]);
   useEffect(() => { document.title = `${pageTitle} · 译洋`; }, [pageTitle]);
   const minimum = selectedQuestion.wordLimit?.min || 0;
   const isTranslation = selectedQuestion.task === "translation";
@@ -405,19 +415,19 @@ export default function Studio({
   }, [notice]);
   useEffect(() => {
     setReviewConnectionNotice("");
-    if (!user || !selectedReview || selectedReview.status !== "processing") return;
-    const scope = currentReviewScope();
-    const token = reviewView.current.capture(scope, selectedReview.id);
-    if (!token) return;
+    if (!user || !selectedReview || !reviewIsUpdating(selectedReview)) return;
+    const token = selectedReviewToken;
+    if (!token || !reviewView.current.owns(token, currentReviewScope())) return;
     const expectedReviewId = selectedReview.id;
     return pollReview<Review>({
       read: async (signal) => (await api<{ review: Review }>(`/api/reviews?id=${encodeURIComponent(expectedReviewId)}`, { signal })).review,
+      shouldContinue: reviewIsUpdating,
       receive: (review) => {
         if (review.id !== expectedReviewId || !reviewView.current.accept(token, review, currentReviewScope())) return;
-        setSelectedReviewState(review);
+        setReviewSelection({ review, token });
         setReviews((old) => [review, ...old.filter((r) => r.id !== review.id)]);
         setReviewing(reviewView.current.busy(currentReviewScope()));
-        if (review.status !== "processing") requestRef.current = null;
+        if (selectedReview.status === "processing" && review.status !== "processing") requestRef.current = null;
       },
       problem: (message, stopped) => {
         if (!reviewView.current.owns(token, currentReviewScope())) return;
@@ -427,14 +437,17 @@ export default function Studio({
           setReviewing(reviewView.current.busy(currentReviewScope()));
         }
       },
+      intervalMs: selectedReview.status === "processing" ? 4000 : 12000,
       visible: () => document.visibilityState === "visible",
     });
-  }, [user?.id, selectedReview?.id, selectedReview?.status]);
+  }, [user?.id, selectedReviewToken, selectedReview?.id, selectedReview?.status, !!selectedReview?.recovery, !!selectedReview?.feedback?.revisionRetry]);
 
   function navigate(next: View) {
     setView(next);
     setFocus(false);
     setError("");
+    setQuestionCheck(null);
+    if (next !== "bank") setQuestionReplacementScope(null);
     window.scrollTo({ top: 0, behavior: "instant" });
   }
   async function openSavedReview(id: string) {
@@ -444,7 +457,7 @@ export default function Studio({
     try {
       const result = await api<{ review: Review }>(`/api/reviews?id=${encodeURIComponent(id)}`);
       if (result.review.id !== id || !reviewView.current.accept(token, result.review, currentReviewScope())) return;
-      setSelectedReviewState(result.review);
+      setReviewSelection({ review: result.review, token });
       setReviewing(reviewView.current.busy(currentReviewScope()));
       navigate("report");
     } catch (error) {
@@ -516,23 +529,47 @@ export default function Studio({
       setError((error as Error).message);
     }
   }
-  async function submitReview() {
+  function openQuestionCheck() {
+    const draft = draftSwitchSnapshot();
+    const question = resolvePracticeQuestion(draft.input.questionId, draft.input.customQuestion, questions);
+    if (!question) {
+      setQuestionReplacementScope(draft.scope);
+      navigate("bank");
+      return;
+    }
+    setQuestionCheck({ ...draft, question, forSubmission: false });
+  }
+  async function submitReview(confirmed?: QuestionCheck) {
     if (!user) {
       setLoginOpen(true);
       return;
     }
     if (reviewing || reviewView.current.busy(currentReviewScope()) || saving || draftSaveFlight.current.busy(currentDraftScope())) return;
-    if (words < (isTranslation ? 1 : 30)) {
-      setError(isTranslation ? "请先填写已完成的英文译文；有漏译也可以提交评分。" : "请至少写 30 个英文单词再提交批改。");
+    const draft = draftSwitchSnapshot();
+    const snapshot = draft.input;
+    const question = resolvePracticeQuestion(snapshot.questionId, snapshot.customQuestion, questions);
+    if (confirmed) {
+      setQuestionCheck(null);
+      if (savedDraftSwitchStatus(confirmed, draft) !== "ready" || confirmed.question !== question) {
+        setError("题目或作答已更新，请重新核对后提交。");
+        return;
+      }
+    }
+    if (!question) {
+      setError("当前题目无法载入，请更换为正确的题目后提交。");
+      return;
+    }
+    const translation = question.task === "translation";
+    if (wordCount(snapshot.essay) < (translation ? 1 : 30)) {
+      setError(translation ? "请先填写已完成的英文译文；有漏译也可以提交评分。" : "请至少写 30 个英文单词再提交批改。");
       editor.current?.focus();
       return;
     }
-    if (configured === false) {
-      setError("批改服务尚未配置。你仍然可以保存草稿，稍后再来批改。");
+    setError("");
+    if (!confirmed && !translation && snapshot.questionId !== null && snapshot.title?.trim()) {
+      setQuestionCheck({ ...draft, question, forSubmission: true });
       return;
     }
-    setError("");
-    const snapshot = structuredClone(inputRef.current);
     const id = generation.current;
     const submission = reviewView.current.beginSubmission(currentReviewScope());
     setReviewing(true);
@@ -562,7 +599,7 @@ export default function Studio({
       setReviews((old) => [result.review, ...old.filter((r) => r.id !== result.review.id)]);
       setReviewing(reviewView.current.busy(currentReviewScope()));
       if (selected) {
-        setSelectedReviewState(result.review);
+        setReviewSelection({ review: result.review, token: submission.selection });
         navigate("report");
       }
       if (result.review.status !== "processing") requestRef.current = null;
@@ -629,7 +666,7 @@ export default function Studio({
       : undefined) || matching[0];
     if (q) void chooseQuestion(q);
   }
-  function openCustom(edit = false) {
+  function openCustom(mode: CustomQuestionMode = "new") {
     if (!user) {
       setLoginOpen(true);
       return;
@@ -638,9 +675,9 @@ export default function Studio({
       setAnswerOpen(true);
       return;
     }
-    setEditingCustom(edit);
+    setCustomMode(mode);
     setCustomSeed(
-      (edit ? input.customQuestion : undefined) || {
+      (mode !== "new" ? inputRef.current.customQuestion : undefined) || {
         stem: "",
         sourceText: "",
         task: selectedQuestion.task,
@@ -653,6 +690,17 @@ export default function Studio({
     setCustomKey((v) => v + 1);
     setCustomOpen(true);
   }
+  function replaceQuestion(next: Pick<EssayInput, "questionId" | "customQuestion">) {
+    if (reviewing || saving || draftSaveFlight.current.busy(currentDraftScope())) return;
+    if (answerBusy) {
+      setAnswerOpen(true);
+      return;
+    }
+    update(next);
+    setCustomOpen(false);
+    navigate("writer");
+    showMessage("题目已更换，当前作答已保留。");
+  }
   async function useCustom(q: NonNullable<EssayInput["customQuestion"]>) {
     if (!user) {
       setLoginOpen(true);
@@ -663,8 +711,12 @@ export default function Studio({
       setAnswerOpen(true);
       return;
     }
-    if (editingCustom && inputRef.current.questionId === null) {
-      update({ ...inputRef.current, customQuestion: q });
+    if (customMode === "replace") {
+      replaceQuestion({ questionId: null, customQuestion: q });
+      return;
+    }
+    if (customMode === "edit" && inputRef.current.questionId === null) {
+      update({ customQuestion: q });
       setCustomOpen(false);
       showMessage("题目已更新，作答已保留。");
       return;
@@ -744,9 +796,10 @@ export default function Studio({
     { id: "notebook" as const, label: "错题本", icon: BookBookmark },
     { id: "resources" as const, label: "补充资料", icon: GraduationCap },
     { id: "teacher" as const, label: "AI 老师", icon: ChalkboardTeacher },
+    { id: "support" as const, label: "赞赏区", icon: Heart },
   ];
   const loading = !hydrated || !bankReady;
-  const announcementBlocked = loading || !authLoaded || loginOpen || customOpen || answerOpen || mobileMenuOpen || reviewing || saving || answerBusy || focus;
+  const announcementBlocked = loading || !authLoaded || loginOpen || supportOpen || customOpen || answerOpen || mobileMenuOpen || reviewing || saving || answerBusy || focus;
   return (
     <div ref={shell} className={`app-shell ${focus ? "focus-mode" : ""} ${view === "teacher" ? "teacher-active" : ""}`}>
       <StudioMotion root={shell} scene={view} questionKey={`${selectedQuestion.id}:${selectedQuestion.examType}:${selectedQuestion.task}:${selectedQuestion.stem}:${selectedQuestion.sourceText || ""}`} />
@@ -831,12 +884,14 @@ export default function Studio({
                   resources: "补充资料",
                   teacher: "AI 老师",
                   report: "批改报告",
+                  support: "赞赏区",
                 }[view]
               }
             </b>
           </div>
           <div className="topbar-right">
             <a href="/download" className="client-download-link" title="下载客户端" aria-label="下载客户端"><DownloadSimple size={18} /><span>下载客户端</span></a>
+            <button type="button" className="support-author-trigger" aria-label="赞赏站长" title="赞赏站长" onClick={() => setSupportOpen(true)}><Heart size={17} /><span>赞赏站长</span></button>
             <button type="button" className="announcement-shortcut" aria-label="网站公告" title="网站公告" disabled={announcementBlocked} onClick={() => setAnnouncementOpen(true)}><BellSimple size={17} /><span>网站公告</span></button>
             <FontSizeControl />
             <OfficialGroup compact />
@@ -1055,7 +1110,7 @@ export default function Studio({
                       {selectedQuestion.sourceType === "custom" && (
                         <button
                           className="text-button"
-                          onClick={() => openCustom(true)}
+                          onClick={() => openCustom("edit")}
                         >
                           编辑自选题目
                           <ArrowRight size={14} />
@@ -1116,7 +1171,7 @@ export default function Studio({
                       <input
                         className="essay-title"
                         aria-label="练习标题"
-                        placeholder="练习标题（可选）"
+                        placeholder="练习标题（用于记录，可选）"
                         maxLength={120}
                         value={user ? input.title : ""}
                         onChange={(e) => update({ title: e.target.value })}
@@ -1219,6 +1274,12 @@ export default function Studio({
                         )}
                       </span>
                     </div>
+                    {user && <div className="review-question-line">
+                      <p><span>批改题目</span> {activeQuestion ? questionTitle(activeQuestion) : "题目待选择"}</p>
+                      <button type="button" className="text-button" onClick={openQuestionCheck} disabled={loading || saving || reviewing}>
+                        核对或换题<ArrowRight size={15} />
+                      </button>
+                    </div>}
                     <div className="editor-actions">
                       <button
                         className="button secondary"
@@ -1235,7 +1296,7 @@ export default function Studio({
                       <button
                         className="button primary review-button"
                         disabled={loading || reviewing || saving}
-                        onClick={submitReview}
+                        onClick={() => void submitReview()}
                       >
                         {reviewing ? (
                           <SpinnerGap size={19} className="spin" />
@@ -1276,13 +1337,24 @@ export default function Studio({
                 </button>
               </div>
             ) : (
-              <QuestionBank
-                questions={bankReady ? questions : []}
-                initialSupplementary={isSupplementaryQuestion(selectedQuestion)}
-                onCultureMaterials={() => { setResourceTab("culture"); navigate("resources"); }}
-                onSelect={(q) => void chooseQuestion(q)}
-                onCustom={() => openCustom()}
-              />
+              <>
+                {replacingQuestion && <div className="review-question-line bank-question-change">
+                  <p>为当前作答换题，保留已写内容。</p>
+                  <button type="button" className="text-button" onClick={() => navigate("writer")}>返回作答</button>
+                </div>}
+                <QuestionBank
+                  questions={bankReady ? questions : []}
+                  initialLevel={replacingQuestion ? selectedQuestion.examType : undefined}
+                  initialTask={replacingQuestion ? selectedQuestion.task : undefined}
+                  initialSupplementary={isSupplementaryQuestion(selectedQuestion)}
+                  onCultureMaterials={() => { setResourceTab("culture"); navigate("resources"); }}
+                  onSelect={(q) => {
+                    if (replacingQuestion) replaceQuestion({ questionId: q.id, customQuestion: undefined });
+                    else void chooseQuestion(q);
+                  }}
+                  onCustom={() => openCustom(replacingQuestion ? "replace" : "new")}
+                />
+              </>
             ))}
           {view === "resources" && (
             <SupplementaryResources
@@ -1442,24 +1514,15 @@ export default function Studio({
                         )}
                       </span>
                       <div>
-                        <h3>{r.input.title || r.question.name}</h3>
+                        <h3>{r.input.title || questionTitle(r.question)}</h3>
+                        {r.input.title && <p>批改题目 · {questionTitle(r.question)}</p>}
                         <p>
                           {levelLabel(r.question.examType)}
                           {taskLabel(r.question.task)} ·{" "}
                           {dateLabel(r.createdAt)}
                         </p>
                       </div>
-                      <span
-                        className={`tag ${r.status === "failed" ? "warning" : r.status === "processing" ? "subtle" : ""}`}
-                      >
-                        {r.status === "processing"
-                          ? reviewProgress(r).label
-                          : r.status === "failed"
-                            ? "未完成"
-                            : r.feedback?.holisticScore !== null
-                              ? `${r.feedback?.holisticScore ?? "未评"} / 15`
-                              : "语言反馈"}
-                      </span>
+                      <ReviewHistoryStatus review={r} />
                       <ArrowRight size={19} />
                     </button>
                   ))}
@@ -1501,15 +1564,17 @@ export default function Studio({
               }}
             />
           )}
+          {view === "support" && <SupportSection />}
         </main>
       </div>
       <SiteAnnouncement
         open={announcementOpen}
         onOpenChange={setAnnouncementOpen}
         blocked={announcementBlocked}
-        autoBlocked={timerOn || !!input.essay.trim() || view === "teacher" || view === "sentences" || view === "report" || view === "notebook"}
-        onMaterials={() => { setResourceTab("culture"); navigate("resources"); }}
+        autoBlocked={timerOn || !!input.essay.trim() || view === "teacher" || view === "sentences" || view === "report" || view === "notebook" || view === "support"}
+        onSupport={() => navigate("support")}
       />
+      <SupportAuthor open={supportOpen} onOpenChange={setSupportOpen} />
       <AuthDialog
         open={authLoaded && !user && loginOpen}
         onOpenChange={setLoginOpen}
@@ -1520,11 +1585,42 @@ export default function Studio({
           showMessage(`欢迎，${u.name}。`);
         }}
       />
+      {user && questionCheck && <Modal
+        open
+        onOpenChange={(open) => { if (!open) setQuestionCheck(null); }}
+        title={questionCheck.forSubmission ? "确认批改题目" : "本次批改题目"}
+        description="确认题干与当前作答相符。换题会保留已写内容。"
+        wide
+      >
+        <div className="review-question-prompt" role="region" aria-label="本次批改题干" tabIndex={0}>
+          <h3>{questionTitle(questionCheck.question)}</h3>
+          <p className="question-stem" lang="en">{questionCheck.question.stem}</p>
+          {questionCheck.question.sourceText && <p className="translation-source">{questionCheck.question.sourceText}</p>}
+          {questionCheck.input.customQuestion?.visualDescription && <p>{questionCheck.input.customQuestion.visualDescription}</p>}
+          {questionCheck.question.images.length > 0 && <div className="question-images">
+            {questionCheck.question.images.map((src, index) => <img key={src} src={src} alt={"题图 " + (index + 1)} />)}
+          </div>}
+        </div>
+        <div className="review-question-actions">
+          <button type="button" className="button secondary" onClick={() => {
+            setQuestionReplacementScope(questionCheck.scope);
+            navigate("bank");
+          }}>从题库换题</button>
+          <button type="button" className="button secondary" onClick={() => {
+            setQuestionCheck(null);
+            openCustom("replace");
+          }}>改用自选题</button>
+          {questionCheck.forSubmission && <button type="button" className="button primary" onClick={() => void submitReview(questionCheck)}>
+            按此题批改<ArrowRight size={17} />
+          </button>}
+        </div>
+      </Modal>}
       {user && <CustomQuestionDialog
         key={customKey}
         open={customOpen}
         onOpenChange={setCustomOpen}
         seed={customSeed}
+        keepAnswer={customMode !== "new"}
         loggedIn={!!user}
         importerAvailable={importerAvailable}
         onLogin={() => {
@@ -1554,8 +1650,11 @@ export default function Studio({
     </div>
   );
 }
-function customAsQuestion(input: EssayInput): Question {
-  const c = input.customQuestion!;
+function resolvePracticeQuestion(questionId: EssayInput["questionId"], custom: EssayInput["customQuestion"], questions: Question[]) {
+  if (questionId !== null) return questions.find((q) => q.id === questionId);
+  return custom ? customAsQuestion(custom) : undefined;
+}
+function customAsQuestion(c: NonNullable<EssayInput["customQuestion"]>): Question {
   return {
     id: 0,
     name: "自选题目",

@@ -1,22 +1,22 @@
 {
-  "version": "1.0.28",
-  "publishedAt": "2026-11-15",
+  "version": "1.0.41",
+  "publishedAt": "2026-12-01",
   "site": "https://yiyangcet.xyz",
-  "releaseNotes": "翻译逐句修改增加对应中文原句，与我的译句、修改后和修改原因一起对照；逐句下载与报告导出同步保留中文原句。",
+  "releaseNotes": "作答受理后立即显示暂估分。写作证据缺失时单独复核。两次评分不一致时，由第三次复核比较依据，采用获支持的分数并显示已完成。",
   "nativeUpdateVersion": "1.0.2",
   "android": {
-    "versionCode": 29,
-    "file": "yiyang-1.0.28-android.apk",
+    "versionCode": 42,
+    "file": "yiyang-1.0.41-android.apk",
     "bytes": 53718,
-    "sha256": "14538512d2d03dc06b21a53121ac889a6b7960ad1b7824e3552dffb6ed6c5658",
+    "sha256": "cc739f2fa1b15beb2a1ea5eb22e9fadfd95ea0d57759b3d2974ef35efd07fa3e",
     "minimum": "Android 8.0",
-    "version": "1.0.28"
+    "version": "1.0.41"
   },
   "windows": {
-    "file": "yiyang-1.0.28-windows-x64-setup.exe",
+    "file": "yiyang-1.0.41-windows-x64-setup.exe",
     "minimum": "Windows 10 / 11（64 位）",
-    "bytes": 2213646,
-    "sha256": "a807e5fade77fae34901e7d1a4cade8ca5923140372a674a2665d6aed274ebe2",
-    "version": "1.0.28"
+    "bytes": 2213290,
+    "sha256": "ef56c47dc0c8c5526485985650ec822e63b164f792f182bb825fe79e1d6f5363",
+    "version": "1.0.41"
   }
 }

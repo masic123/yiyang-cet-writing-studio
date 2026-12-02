@@ -6,12 +6,13 @@ import { join } from "node:path";
 import { sqliteDatabase } from "../server/database";
 import { createReviewJobs } from "../server/review-jobs";
 import { abortableFetch, fencedDatabase } from "../worker/ai-capacity";
-import { beginReview, expireReviews, getReview, listReviews } from "../worker/repository";
+import { beginReview, expireReviews, finishReview, getReview, listReviews } from "../worker/repository";
 import { createSession } from "../worker/auth";
 import worker from "../worker/index";
 import { questions, resolveQuestion } from "../src/lib/content";
 import { assessEssay } from "../src/lib/reviewer";
-import { HttpError } from "../src/lib/http";
+import { HttpError, reviewBalanceFailure, reviewBalanceRetrySeconds, scoringReviewFailure } from "../src/lib/http";
+import { reviewProgress } from "../src/lib/review-progress";
 import type { AiJobs, ReviewQueueInfo } from "../src/lib/ai-jobs";
 import type { Env } from "../worker/types";
 import type { EssayInput, Feedback } from "../src/lib/types";
@@ -60,20 +61,29 @@ test("review admission returns 202 immediately and repeat request keys address o
   assert.equal(first.headers.get("Cache-Control"), "no-store");
   const saved = (await first.json()).review;
   assert.equal(saved.status, "processing"); assert.deepEqual(saved.queue, queued);
+  assert.ok(Number.isInteger(saved.provisionalScore) && saved.provisionalScore >= 0 && saved.provisionalScore <= 15);
   const retry = await f.request("/api/reviews", body);
-  assert.equal(retry.status, 202); assert.equal((await retry.json()).review.id, saved.id);
+  assert.equal(retry.status, 202);
+  const repeated = (await retry.json()).review;
+  assert.equal(repeated.id, saved.id);
+  assert.equal(repeated.provisionalScore, saved.provisionalScore);
   assert.equal(admitted.size, 1);
   assert.equal(f.sql.prepare("SELECT COUNT(*) AS n FROM reviews").get()!.n, 1);
   const publicConfig = await (await f.request("/api/config")).json();
   assert.deepEqual(publicConfig.aiQueue, { enabled: true, concurrency: 3, maxPending: 30 });
 });
 
-test("queue overload returns Retry-After, preserves the answer and releases the account for a later retry", async t => {
+test("queue overload returns a saved provisional report and Retry-After, and releases the account for retry", async t => {
   const f = await fixture(t);
   f.env.AI_JOBS = fakeJobs({ enqueueReview: async () => { throw new HttpError(429, "批改任务较多，作答已保留。", "AI_QUEUE_FULL", 5); }, reviewInfo: () => undefined });
   const response = await f.request("/api/reviews", { input: input(), requestKey: key() });
-  assert.equal(response.status, 429); assert.equal(response.headers.get("Retry-After"), "5");
-  assert.equal((await response.json()).code, "AI_QUEUE_FULL");
+  assert.equal(response.status, 200); assert.equal(response.headers.get("Retry-After"), "5");
+  const review = (await response.json()).review;
+  assert.equal(review.status, "failed");
+  assert.equal(review.feedback, null);
+  assert.ok(Number.isInteger(review.provisionalScore));
+  const detail = (await (await f.request(`/api/reviews?id=${review.id}`)).json()).review;
+  assert.equal(detail.provisionalScore, review.provisionalScore);
   const stored = f.sql.prepare("SELECT status,input FROM reviews").get()!;
   assert.equal(stored.status, "failed"); assert.equal(JSON.parse(String(stored.input)).essay, essay);
   f.env.AI_JOBS = fakeJobs();
@@ -127,7 +137,11 @@ test("real scheduler persists a review across restart and commits one completed 
   const second = createReviewJobs(f.env, options); second.start();
   try {
     await until(async () => (await getReview(f.env, "learner", id)).status === "completed");
-    assert.equal(calls, 1); assert.equal((await getReview(f.env, "learner", id)).queue, undefined);
+    assert.equal(calls, 1);
+    const completed = await getReview(f.env, "learner", id);
+    assert.equal(completed.queue, undefined);
+    assert.equal(completed.provisionalScore, undefined);
+    assert.equal(completed.feedback?.holisticScore, 11);
     assert.equal(f.sql.prepare("SELECT COUNT(*) AS n FROM leaderboard_receipts WHERE review_id=?").get(id)!.n, 1);
   } finally { await second.stop(); }
 });
@@ -147,19 +161,280 @@ test("runtime repairs the cross-database admission gap and bounds transient retr
   } finally { await runtime.stop(); }
 });
 
-test("invalid scoring results fail once and never enter an automatic retry loop", async t => {
+test("a malformed original audit resumes after restart, without resubmission or duplicate receipts", async t => {
   const f = await fixture(t); const directory = mkdtempSync(join(tmpdir(), "writing-queue-permanent-"));
-  t.after(() => rmSync(directory, { recursive: true, force: true })); let calls = 0;
-  const runtime = createReviewJobs(f.env, { path: join(directory, "jobs.sqlite"), site: "fixture", scheduler: { maxConcurrent: 1, maxQueued: 4, maxQueueMs: 60000, maxRunMs: 1000, pollMs: 10, leaseMs: 300, recoverMs: 20, retryBaseMs: 10 }, assess: async () => { calls++; throw new HttpError(502, "Synthetic invalid result", "INVALID_FEEDBACK"); } });
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  let clock = Date.now();
+  const attempts: number[] = [];
+  const options = {
+    path: join(directory, "jobs.sqlite"), site: "cet",
+    scheduler: { maxConcurrent: 1, maxQueued: 4, maxQueueMs: 60000, maxRunMs: 1000, pollMs: 10, leaseMs: 300, recoverMs: 20, retryBaseMs: 10, now: () => clock },
+    assess: async (...args: Parameters<NonNullable<Parameters<typeof createReviewJobs>[1]["assess"]>>) => {
+      const attempt = args[3] ?? 0;
+      attempts.push(attempt);
+      if (!attempt) throw new HttpError(502, "Synthetic invalid result", "INVALID_FEEDBACK");
+      if (attempt === 1) throw new HttpError(502, "Synthetic disputed evidence", "SCORING_INCONSISTENT");
+      return providerFeedback;
+    },
+  };
+  const runtime = createReviewJobs(f.env, options);
   runtime.start();
+  const initial = { input: input(), requestKey: key() };
+  let reviewId = "";
   try {
-    const response = await f.request("/api/reviews", { input: input(), requestKey: key() }); assert.equal(response.status, 202);
-    const id = (await response.json()).review.id;
-    await until(async () => (await getReview(f.env, "learner", id)).status === "failed");
-    assert.equal(calls, 1); assert.equal((await getReview(f.env, "learner", id)).input.essay, essay);
+    const response = await f.request("/api/reviews", initial); assert.equal(response.status, 202);
+    reviewId = (await response.json()).review.id;
+    await until(async () => (await getReview(f.env, "learner", reviewId)).recovery?.attempt === 1);
+    const pending = await getReview(f.env, "learner", reviewId);
+    assert.equal(pending.status, "processing");
+    assert.equal(pending.feedback, null);
+    assert.equal(pending.error, null);
+    assert.equal(pending.input.essay, essay);
+    assert.equal((await f.request(`/api/reviews?id=${reviewId}`, undefined, "other")).status, 404);
+    const repeat = await f.request("/api/reviews", { ...initial, requestKey: key() });
+    const repeated = (await repeat.json()).review;
+    assert.equal(repeated.id, reviewId);
+    assert.equal(repeated.recovery.attempt, 1);
+  } finally { await runtime.stop(); }
+  clock += 3030;
+  const afterRestart = createReviewJobs(f.env, options);
+  afterRestart.start();
+  try {
+    await until(async () => (await getReview(f.env, "learner", reviewId)).recovery?.attempt === 2);
+    assert.equal((await getReview(f.env, "learner", reviewId)).feedback, null);
+    clock += 3030;
+    await until(async () => (await getReview(f.env, "learner", reviewId)).status === "completed");
+    const completed = await getReview(f.env, "learner", reviewId);
+    assert.deepEqual(attempts, [0, 1, 2]);
+    assert.equal(completed.recovery, undefined);
+    assert.equal(completed.error, null);
+    assert.equal(completed.feedback?.holisticScore, 11);
+    assert.equal(f.sql.prepare("SELECT COUNT(*) AS n FROM reviews").get()!.n, 1);
+    assert.equal(f.sql.prepare("SELECT COUNT(*) AS n FROM review_recoveries").get()!.n, 0);
+    assert.equal(f.sql.prepare("SELECT COUNT(*) AS n FROM leaderboard_receipts WHERE review_id=?").get(reviewId)!.n, 1);
+  } finally { await afterRestart.stop(); }
+});
+
+test("three failed original audits end automatic recovery and allow a fresh submission", async t => {
+  const f = await fixture(t);
+  let clock = Date.now();
+  let canComplete = false;
+  const attempts: number[] = [];
+  const runtime = createReviewJobs(f.env, {
+    path: ":memory:", site: "cet", scheduler: { now: () => clock },
+    assess: async (_review, _owner, _fetch, attempt = 0) => {
+      attempts.push(attempt);
+      if (canComplete) return providerFeedback;
+      throw new HttpError(502, "Synthetic disputed evidence", "SCORING_INCONSISTENT");
+    },
+  });
+  try {
+    const submitted = { input: input(), requestKey: key() };
+    const response = await f.request("/api/reviews", submitted);
+    assert.equal(response.status, 202);
+    const { review: admitted } = await response.json();
+    const reviewId = admitted.id;
+    assert.ok(Number.isInteger(admitted.provisionalScore));
+    await runtime.tick();
+    for (let attempt = 1; attempt <= 3; attempt++) {
+      await until(async () => (await getReview(f.env, "learner", reviewId)).recovery?.attempt === attempt);
+      clock = Number(f.sql.prepare("SELECT next_at FROM review_recoveries WHERE review_id=?").get(reviewId)!.next_at) + 5000;
+      await runtime.tick();
+    }
+    await until(async () => (await getReview(f.env, "learner", reviewId)).status === "failed");
+    const failed = (await (await f.request(`/api/reviews?id=${reviewId}`)).json()).review;
+    assert.equal(failed.recovery, undefined);
+    assert.equal(failed.feedback, null);
+    assert.equal(failed.provisionalScore, admitted.provisionalScore);
+    assert.equal(failed.input.essay, essay);
+    assert.match(failed.error, /已保留/);
+    assert.equal(f.sql.prepare("SELECT COUNT(*) AS n FROM review_recoveries").get()!.n, 0);
+    assert.deepEqual(attempts, [0, 1, 2, 3]);
+
+    const duplicate = await f.request("/api/reviews", submitted);
+    assert.equal((await duplicate.json()).review.id, reviewId);
+    canComplete = true;
+    const retry = await f.request("/api/reviews", { ...submitted, requestKey: key() });
+    assert.equal(retry.status, 202);
+    const retryId = (await retry.json()).review.id;
+    assert.notEqual(retryId, reviewId);
+    await runtime.tick();
+    await until(async () => (await getReview(f.env, "learner", retryId)).status === "completed");
+    assert.deepEqual(f.sql.prepare("SELECT review_id FROM leaderboard_receipts").all().map(row => row.review_id), [retryId]);
   } finally { await runtime.stop(); }
 });
 
+test("scheduler clears old and over-limit original recoveries even before their next retry", async t => {
+  const f = await fixture(t);
+  const clock = Date.now();
+  const nextAt = clock + 3600_000;
+  async function saveRecovery(age: number, attempt: number, message: string) {
+    const { review } = await beginReview(f.env, "learner", input(), key(), "synthetic");
+    await finishReview(f.env, "learner", review.id, null, message, { recoverAt: nextAt });
+    f.sql.prepare("UPDATE reviews SET created_at=? WHERE id=?").run(new Date(clock - age).toISOString(), review.id);
+    f.sql.prepare("UPDATE review_recoveries SET attempt=? WHERE review_id=?").run(attempt, review.id);
+    return review.id;
+  }
+  const expired = await saveRecovery(30 * 60_000, 1, scoringReviewFailure);
+  const overLimit = await saveRecovery(0, 4, scoringReviewFailure);
+  const withinLimit = await saveRecovery(29 * 60_000, 3, scoringReviewFailure);
+  const waitingForBalance = await saveRecovery(3 * 3600_000, 7, reviewBalanceFailure);
+
+  f.env.DEEPSEEK_API_KEY = undefined;
+  const runtime = createReviewJobs(f.env, { path: ":memory:", site: "cet", scheduler: { now: () => clock } });
+  try {
+    await runtime.tick();
+    for (const id of [expired, overLimit]) {
+      const review = await getReview(f.env, "learner", id);
+      assert.equal(review.status, "failed");
+      assert.equal(review.recovery, undefined);
+      assert.equal(review.feedback, null);
+      assert.equal(review.input.essay, essay);
+    }
+    assert.equal((await getReview(f.env, "learner", withinLimit)).recovery?.attempt, 3);
+    assert.deepEqual((await getReview(f.env, "learner", waitingForBalance)).recovery, { attempt: 7, reason: "provider_balance" });
+  } finally { await runtime.stop(); }
+});
+
+test("balance outages hold the original report, share one probe, and resume after a restart", async t => {
+  const f = await fixture(t);
+  const directory = mkdtempSync(join(tmpdir(), "cet-review-balance-"));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  let clock = Date.now();
+  let funded = false;
+  let completions = 0;
+  let balanceChecks = 0;
+  const options = {
+    path: join(directory, "jobs.sqlite"), site: "cet",
+    scheduler: { maxConcurrent: 2, maxQueued: 4, pollMs: 10, leaseMs: 300, recoverMs: 20, now: () => clock },
+    fetch: (async (url, init) => {
+      if (String(url) === "https://api.deepseek.com/user/balance") {
+        assert.equal(init?.method ?? "GET", "GET");
+        balanceChecks++;
+        return Response.json({ is_available: funded });
+      }
+      assert.equal(String(url), "https://api.deepseek.com/chat/completions");
+      completions++;
+      return new Response(null, { status: funded ? 200 : 402 });
+    }) satisfies typeof fetch,
+    assess: async (review: Awaited<ReturnType<typeof getReview>>, _owner: string, providerFetch: typeof fetch) => {
+      if (!funded) return assessEssay(review.input, review.question, f.env, undefined, providerFetch);
+      assert.equal((await providerFetch("https://api.deepseek.com/chat/completions", { method: "POST" })).status, 200);
+      return providerFeedback;
+    },
+  };
+  const submitted = { input: input(), requestKey: key() };
+  const first = createReviewJobs(f.env, options);
+  let reviewId = "", otherId = "";
+  try {
+    first.start();
+    const response = await f.request("/api/reviews", submitted);
+    assert.equal(response.status, 202);
+    reviewId = (await response.json()).review.id;
+    await until(async () => (await getReview(f.env, "learner", reviewId)).recovery?.attempt === 1);
+    const pending = await getReview(f.env, "learner", reviewId);
+    assert.deepEqual(pending.recovery, { attempt: 1, reason: "provider_balance" });
+    assert.equal(pending.status, "processing");
+    assert.equal(pending.error, null);
+    assert.equal(pending.input.essay, essay);
+    assert.match(reviewProgress(pending).description, /自动补批/);
+    const repeated = await f.request("/api/reviews", { ...submitted, requestKey: key() });
+    assert.equal((await repeated.json()).review.id, reviewId);
+    const other = await f.request("/api/reviews", { ...submitted, requestKey: key() }, "other");
+    assert.equal(other.status, 202);
+    otherId = (await other.json()).review.id;
+    await until(async () => (await getReview(f.env, "other", otherId)).recovery?.attempt === 1);
+    assert.equal(completions, 1);
+    assert.equal(balanceChecks, 0);
+
+    clock += reviewBalanceRetrySeconds * 1000 + 25;
+    await until(async () => (await getReview(f.env, "learner", reviewId)).recovery?.attempt === 2 && (await getReview(f.env, "other", otherId)).recovery?.attempt === 2);
+    assert.equal(balanceChecks, 1);
+    assert.equal(completions, 1);
+  } finally { await first.stop(); }
+
+  const restarted = createReviewJobs(f.env, options);
+  try {
+    restarted.start();
+    await restarted.tick();
+    assert.equal((await getReview(f.env, "learner", reviewId)).recovery?.attempt, 2);
+    funded = true;
+    clock += reviewBalanceRetrySeconds * 1000 + 25;
+    await until(async () => (await getReview(f.env, "learner", reviewId)).status === "completed" && (await getReview(f.env, "other", otherId)).status === "completed");
+    assert.equal(completions, 3);
+    assert.equal(f.sql.prepare("SELECT COUNT(*) AS n FROM reviews").get()!.n, 2);
+    assert.equal(f.sql.prepare("SELECT COUNT(*) AS n FROM review_recoveries").get()!.n, 0);
+    assert.equal(f.sql.prepare("SELECT COUNT(*) AS n FROM leaderboard_receipts WHERE review_id=?").get(reviewId)!.n, 1);
+  } finally { await restarted.stop(); }
+});
+
+test("failed revisions retry persistently, only publish a checked rewrite, and leave the original receipt intact", async t => {
+  const f = await fixture(t);
+  const directory = mkdtempSync(join(tmpdir(), "cet-background-revision-"));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  let clock = Date.now();
+  const attempts: number[] = [];
+  const initial: Feedback = {
+    ...providerFeedback,
+    assessmentFingerprint: "verified-original",
+    scoreReason: "Original grade is fixed after independent verification.",
+    improvedEssay: "The unverified draft must not appear.",
+    scoringEvidence: { taskChecks: [], findings: [] },
+    revisionAssessment: { status: "needs_work", holisticScore: 12, bandRange: "10-12", summary: "Still requires a correction.", remainingIssues: ["需修订。"] },
+  };
+  const options = {
+    path: join(directory, "jobs.sqlite"), site: "cet",
+    scheduler: { maxConcurrent: 1, maxQueued: 4, maxQueueMs: 60000, maxRunMs: 1000, pollMs: 10, leaseMs: 300, recoverMs: 20, retryBaseMs: 10, now: () => clock },
+    assess: async () => initial,
+    retryRevision: async (...args: Parameters<NonNullable<Parameters<typeof createReviewJobs>[1]["retryRevision"]>>) => {
+      const [savedInput, , original, , , attempt] = args;
+      assert.equal(savedInput.essay, essay);
+      assert.equal(original.holisticScore, 11);
+      assert.equal(original.assessmentFingerprint, "verified-original");
+      attempts.push(attempt);
+      if (attempt === 1) return { issues: ["复核仍发现原意遗漏。"] };
+      if (attempt === 2) throw new HttpError(502, "synthetic irregular provider output", "INVALID_FEEDBACK");
+      assert.deepEqual(original.revisionAssessment?.remainingIssues, ["复核仍发现原意遗漏。"]);
+      return {
+        improvedEssay: "This is the genuinely verified version of the answer.",
+        assessment: { status: "checked" as const, holisticScore: 14, bandRange: "13-15", summary: "Checked.", remainingIssues: [], assessmentFingerprint: "verified-revision", scoringEvidence: { taskChecks: [], findings: [] } },
+      };
+    },
+  };
+  const runtime = createReviewJobs(f.env, options);
+  const response = await f.request("/api/reviews", { input: input(), requestKey: key() });
+  assert.equal(response.status, 202);
+  const id = (await response.json()).review.id;
+  try {
+    runtime.start();
+    await until(async () => (await getReview(f.env, "learner", id)).status === "completed");
+    const original = (await getReview(f.env, "learner", id)).feedback!;
+    assert.equal(original.improvedEssay, "");
+    assert.equal(original.revisionRetry?.attempt, 1);
+    assert.equal(original.revisionAssessment?.holisticScore, null);
+    assert.equal((await f.request(`/api/reviews?id=${id}`, undefined, "other")).status, 404);
+    clock += 25;
+    await until(async () => (await getReview(f.env, "learner", id)).feedback?.revisionRetry?.attempt === 2);
+    assert.equal((await getReview(f.env, "learner", id)).feedback?.improvedEssay, "");
+  } finally { await runtime.stop(); }
+  clock += 3001;
+  const restarted = createReviewJobs(f.env, options);
+  try {
+    restarted.start();
+    await until(async () => (await getReview(f.env, "learner", id)).feedback?.revisionRetry?.attempt === 3);
+    clock += 10001;
+    await until(async () => (await getReview(f.env, "learner", id)).feedback?.revisionAssessment?.status === "checked");
+    const completed = await getReview(f.env, "learner", id);
+    assert.deepEqual(attempts, [1, 2, 3]);
+    assert.equal(completed.feedback?.revisionRetry, undefined);
+    assert.equal(completed.feedback?.holisticScore, initial.holisticScore);
+    assert.equal(completed.feedback?.scoreReason, initial.scoreReason);
+    assert.deepEqual(completed.feedback?.scoringEvidence, initial.scoringEvidence);
+    assert.equal(completed.feedback?.improvedEssay, "This is the genuinely verified version of the answer.");
+    assert.equal(f.sql.prepare("SELECT COUNT(*) AS n FROM reviews").get()!.n, 1);
+    assert.equal(f.sql.prepare("SELECT COUNT(*) AS n FROM leaderboard_receipts WHERE review_id=?").get(id)!.n, 1);
+  } finally { await restarted.stop(); }
+});
 
 test("late notebook generation and checking results cannot be committed after their shared lease is revoked", async t => {
   const f = await fixture(t); let owned = true;
@@ -192,16 +467,17 @@ test("late notebook generation and checking results cannot be committed after th
 });
 
 
-test("upstream congestion is retryable while credentials and balance failures remain permanent", async () => {
+test("upstream balance exhaustion is distinct from invalid credentials and immediate congestion retries", async () => {
   for (const status of [429, 503, 401, 402]) {
     let calls = 0;
     const provider = (async () => { calls++; return Response.json({ error: "synthetic" }, { status, headers: { "Retry-After": "7" } }); }) as typeof fetch;
     const value = input();
     await assert.rejects(assessEssay(value, resolveQuestion(value), { DEEPSEEK_API_KEY: "synthetic-not-a-real-key" }, { fetch: async () => new Response("asset") }, provider), error => {
       assert.ok(error instanceof HttpError);
-      assert.equal(error.status, status === 429 || status >= 500 ? 503 : 502);
-      assert.equal(error.code, status === 429 || status >= 500 ? "PROVIDER_BUSY" : "PROVIDER_ERROR");
+      assert.equal(error.status, status === 401 ? 502 : 503);
+      assert.equal(error.code, status === 401 ? "PROVIDER_ERROR" : status === 402 ? "PROVIDER_BALANCE" : "PROVIDER_BUSY");
       if (error.code === "PROVIDER_BUSY") assert.equal(error.retryAfterSeconds, 7);
+      if (error.code === "PROVIDER_BALANCE") assert.equal(error.retryAfterSeconds, reviewBalanceRetrySeconds);
       return true;
     });
     assert.equal(calls, 1);

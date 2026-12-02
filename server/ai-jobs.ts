@@ -24,14 +24,15 @@ export type AiJobSnapshot = {
 export type AiJobConfiguration = {
   path: string; site: string;
   executeReview(owner: string, id: string, signal: AbortSignal, stillOwned: () => boolean): Promise<void>;
-  failReview(owner: string, id: string, message: string): Promise<void>;
-  recoverReviews(): Promise<{ owner: string; id: string; createdAt?: string }[]>;
+  failReview(owner: string, id: string, message: string, readyAt?: number): Promise<void>;
+  recoverReviews(): Promise<{ owner: string; id: string; createdAt?: string; background?: boolean }[]>;
   options?: AiJobOptions;
 };
 
 const timeoutMessage = "批改等待或处理超时，本次作答已保留，请稍后重试。";
 const interruptedMessage = "批改任务中断，本次作答已保留，请稍后重试。";
 const retryQueueFullMessage = "当前等待任务已满，本次未自动重试。作答已保留，请稍后重试。";
+const backgroundReview = (id: string | null) => id !== null && /^(?:revision|recovery)\//.test(id);
 function bounded(value: number | undefined, fallback: number, maximum: number) {
   const selected = value ?? fallback;
   if (!Number.isInteger(selected) || selected < 1 || selected > maximum) throw new Error("Invalid AI queue policy");
@@ -154,13 +155,17 @@ export function createAiJobs(configuration: AiJobConfiguration) {
     });
     for (const execution of active.values()) if (!owns(execution.id, execution.token)) execution.controller.abort(new HttpError(504, timeoutMessage, "AI_JOB_TIMEOUT"));
   }
-  function enqueue(owner: string, id: string, createdAt = now()) {
+  function enqueue(owner: string, id: string, createdAt = now(), background = false) {
     if (stopping || closed) throw Object.assign(new HttpError(503, "批改服务正在恢复，请稍后提交。", "AI_QUEUE_STOPPING"), { retryAfterSeconds: 5 });
     const outcome = transaction(() => {
       const existing = row(id);
       if (existing) return { existing };
       const at = now();
       const count = Number(db.prepare("SELECT COUNT(*) AS n FROM ai_jobs WHERE kind='review' AND state IN ('queued','retrying')").get()!.n);
+      if (background) {
+        const backgroundCount = Number(db.prepare("SELECT COUNT(*) AS n FROM ai_jobs WHERE site=? AND (review_id LIKE 'revision/%' OR review_id LIKE 'recovery/%') AND state IN ('queued','retrying','running')").get(site)!.n);
+        if (backgroundCount >= 2 || count >= Math.min(3, maxQueued)) throw busyError();
+      }
       const expired = createdAt + maxQueueMs <= at;
       const full = count >= maxQueued;
       db.prepare("INSERT INTO ai_jobs(id,kind,site,owner,review_id,state,created_at,ready_at,expires_at,failure_pending,last_error) VALUES(?,'review',?,?,?,?,?,?,?,?,?)")
@@ -290,7 +295,7 @@ export function createAiJobs(configuration: AiJobConfiguration) {
         if (stopping) return;
         if (row(pending.id)) continue;
         const original = pending.createdAt ? Date.parse(pending.createdAt) : now();
-        try { enqueue(pending.owner, pending.id, Number.isFinite(original) ? original : now()); }
+        try { enqueue(pending.owner, pending.id, Number.isFinite(original) ? original : now(), pending.background); }
         catch (error) { if (!(error instanceof HttpError)) throw error; }
       }
     }
@@ -298,14 +303,17 @@ export function createAiJobs(configuration: AiJobConfiguration) {
     for (const failed of failures) {
       if (stopping) return;
       try {
-        await failReview(failed.owner, failed.review_id!, failed.last_error ?? interruptedMessage);
-        db.prepare("UPDATE ai_jobs SET failure_pending=0 WHERE id=? AND state='failed'").run(failed.id);
+        await failReview(failed.owner, failed.review_id!, failed.last_error ?? interruptedMessage, failed.ready_at);
+        if (backgroundReview(failed.review_id)) db.prepare("DELETE FROM ai_jobs WHERE id=? AND state='failed'").run(failed.id);
+        else db.prepare("UPDATE ai_jobs SET failure_pending=0 WHERE id=? AND state='failed'").run(failed.id);
       } catch { /* Retain the marker; a later tick repairs the site record. */ }
     }
     while (!stopping) {
       const next = claim();
       if (!next) break;
-      void track(next, (signal, stillOwned) => executeReview(next.owner, next.review_id!, signal, stillOwned), true).catch(() => {});
+      void track(next, (signal, stillOwned) => executeReview(next.owner, next.review_id!, signal, stillOwned), true).then(() => {
+        if (backgroundReview(next.review_id) && !closed) db.prepare("DELETE FROM ai_jobs WHERE id=? AND state='succeeded'").run(next.id);
+      }).catch(() => {});
     }
   }
   function tick(): Promise<void> {

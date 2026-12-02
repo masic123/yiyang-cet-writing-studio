@@ -20,4 +20,10 @@ export const migrations = [
   { version: 1, sql: initial },
   { version: 2, sql: notebook },
   { version: 3, sql: targetPreferences },
+  { version: 4, sql: "CREATE INDEX reviews_revision_retry_due ON reviews(json_extract(feedback,'$.revisionRetry.nextAt'),created_at) WHERE status='completed' AND CASE WHEN json_valid(feedback) THEN json_type(feedback,'$.revisionRetry.nextAt')='integer' ELSE 0 END;" },
+  { version: 5, sql: `CREATE TABLE review_recoveries (
+    review_id TEXT PRIMARY KEY REFERENCES reviews(id) ON DELETE CASCADE,
+    attempt INTEGER NOT NULL CHECK(attempt>0),
+    next_at INTEGER NOT NULL
+  ); CREATE INDEX review_recoveries_due ON review_recoveries(next_at,review_id);` },
 ];

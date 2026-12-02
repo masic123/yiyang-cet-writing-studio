@@ -1,6 +1,11 @@
 import type { Review } from "./types";
 
-export function reviewProgress(review: Pick<Review, "status" | "queue">) {
+export function reviewProgress(review: Pick<Review, "status" | "queue" | "recovery">) {
+  if (review.recovery?.reason === "provider_balance") return {
+    label: "等待服务恢复", title: "作答已保存，等待批改服务恢复",
+    description: "服务恢复后会自动补批，无需重新提交。你可以稍后到“我的练习”查看这份报告。",
+  };
+  if (review.recovery) return { label: "自动复核中", title: "正在后台重新复核原稿", description: "原稿已保存，无需重新提交。通过后会更新这份报告；可以先离开页面。" };
   if (review.status === "completed") return { label: "已完成", title: "批改已完成", description: "报告已保存到你的账号。" };
   if (review.status === "failed") return { label: "未完成", title: "本次批改未完成", description: "作答已保存，可以稍后重试。" };
   if (review.queue?.state === "queued") return {
@@ -11,11 +16,15 @@ export function reviewProgress(review: Pick<Review, "status" | "queue">) {
   return { label: "正在批改", title: "正在阅读你的作答", description: "完成后报告会保存在账号里，可以稍后从“我的练习”查看。" };
 }
 
+export const reviewIsUpdating = (review: Pick<Review, "status" | "recovery" | "feedback">) =>
+  review.status === "processing" || !!review.recovery || !!review.feedback?.revisionRetry;
+
 /** One request at a time; stopped or timed-out requests never update a later view. */
 export function pollReview<T extends { status: string }>(options: {
   read(signal: AbortSignal): Promise<T>;
   receive(review: T): void;
   problem(message: string, stopped?: boolean): void;
+  shouldContinue?(review: T): boolean;
   visible?: () => boolean;
   intervalMs?: number;
   timeoutMs?: number;
@@ -33,7 +42,7 @@ export function pollReview<T extends { status: string }>(options: {
       failures = 0;
       options.problem("");
       options.receive(review);
-      if (review.status !== "processing") { stopped = true; return; }
+      if (!(options.shouldContinue?.(review) ?? review.status === "processing")) { stopped = true; return; }
     } catch (error) {
       if (stopped) return;
       failures++;
@@ -55,7 +64,8 @@ export function pollReview<T extends { status: string }>(options: {
 
 
 export type ReviewViewToken = { scope: string; epoch: number };
-type ReviewSummary = { id: string; status: string };
+type ReviewSummary = { id: string; status: string; recovery?: Review["recovery"] };
+const currentStatus = (review: ReviewSummary | null) => review?.recovery ? "recovering" : review?.status ?? null;
 export type ReviewSubmissionToken = { scope: string; sequence: number; selection: ReviewViewToken };
 /** Synchronous selection and submission ownership close the gap before React effects clean up. */
 export function createReviewViewState() {
@@ -72,12 +82,12 @@ export function createReviewViewState() {
   const choose = (currentScope: string, review: ReviewSummary | null) => {
     ensure(currentScope);
     const token = { scope, epoch: ++epoch };
-    selected = { token, id: review?.id ?? null, status: review?.status ?? null, blocked: false };
+    selected = { token, id: review?.id ?? null, status: currentStatus(review), blocked: false };
     return token;
   };
   const accept = (token: ReviewViewToken, review: ReviewSummary, currentScope: string) => {
     if (!owns(token, currentScope)) return false;
-    selected = { token, id: review.id, status: review.status, blocked: false };
+    selected = { token, id: review.id, status: currentStatus(review), blocked: false };
     return true;
   };
   return {

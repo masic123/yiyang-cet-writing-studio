@@ -12,6 +12,7 @@ import {
   ArrowSquareOut,
 } from "@phosphor-icons/react";
 import { type Review, levelLabel, taskLabel } from "@/lib/types";
+import { questionTitle } from "@/lib/question-titles";
 import { buildRevisions, revisionText } from "@/lib/revisions";
 import { withTranslationSources } from "@/lib/translation-revisions";
 import { methodSourceLabel } from "@/lib/methods";
@@ -41,6 +42,29 @@ const alignmentLabels = {
   missing: "存在漏译",
   mistranslated: "需要纠正",
 };
+
+function displayScore(review: Review) {
+  const verified = review.status === "completed" && !review.recovery && review.feedback?.assessmentScope !== "language_only"
+    ? review.feedback?.holisticScore ?? null
+    : null;
+  if (verified !== null) return { value: verified, provisional: false };
+  return { value: review.provisionalScore ?? null, provisional: review.provisionalScore != null };
+}
+
+export function ReviewHistoryStatus({ review }: { review: Review }) {
+  const score = displayScore(review);
+  const pending = review.status === "processing" || !!review.recovery;
+  const status = pending || review.status === "failed"
+    ? reviewProgress(review).label
+    : !score.provisional && score.value !== null ? `${score.value} / 15` : review.feedback ? "语言反馈" : "未评";
+  return (
+    <span className="grid shrink-0 justify-items-end gap-1">
+      <span className={`tag ${pending ? "subtle" : review.status === "failed" ? "warning" : ""}`}>{status}</span>
+      {score.provisional && <span className="small muted whitespace-nowrap">暂估分 {score.value} / 15</span>}
+    </span>
+  );
+}
+
 export default function Report({
   review,
   connectionNotice,
@@ -60,9 +84,19 @@ export default function Report({
   const [activeSentence, setActiveSentence] = useState<string | null>(null);
   const [navigation, setNavigation] = useState(0);
   const f = review.feedback;
+  const pending = review.status === "processing" || !!review.recovery;
+  const score = displayScore(review);
+  const provisionalNote = pending ? "按当前作答文字计算，待正式复核。" : "本次仅提供暂估分，可重试获取核验分。";
+  const provisionalSummary = score.provisional && <div>
+    <p><strong>暂估分 {score.value} / 15</strong></p>
+    <p className="small">{provisionalNote}</p>
+  </div>;
   const cultureReference = cultureTranslationById.get(review.question.id);
   const revisionUnavailable = f?.revisionAssessment?.status === "unverified" || !f?.improvedEssay.trim();
-  const revisionUnavailableMessage = "完整修改稿暂未提供。原作答的评分与批改反馈已保留，你可以参考逐句修改继续练习。";
+  const revisionPending = !!f?.revisionRetry;
+  const revisionUnavailableMessage = revisionPending
+    ? "完整修改稿正在后台重写和复核。你可以离开本页，无需重新提交；通过后会更新在这份报告里。"
+    : "完整修改稿暂未提供。原作答的评分与批改反馈已保留，你可以参考逐句修改继续练习。";
   const failureMessage = review.error && /^(?:评分复核未通过[：:]|错误核验未完成(?:[，,。]|$)|评分复核未完成(?:[，,。]|$))/.test(review.error)
     ? "本次评分复核未完成，草稿已保留，请稍后重试。"
     : review.error;
@@ -99,18 +133,22 @@ export default function Report({
     return () => cancelAnimationFrame(frame);
   }, [activeSentence, tab, navigation]);
   function exportReport() {
-    if (!f) return;
-    const text = [
+    if (!f && !score.provisional) return;
+    const heading = [
       `# ${levelLabel(review.question.examType)}${taskLabel(review.question.task)}批改报告`,
       `## ${review.question.task === "translation" ? "题干原文" : "本次题目"}\n${review.question.stem}\n\n${review.question.sourceText}`,
-      `AI整体参考分：${f.holisticScore ?? "未评"} / 15\n参考档位：${f.bandRange || "仅语言反馈"}`,
+      score.provisional ? `暂估分 ${score.value} / 15\n${provisionalNote}` : `AI整体参考分：${score.value ?? "未评"} / 15\n参考档位：${f?.bandRange || "仅语言反馈"}`,
+    ];
+    const submittedAnswer = `## ${review.question.task === "translation" ? "我的译文" : "原文"}\n${review.input.essay}`;
+    const text = f ? [
+      ...heading,
       f.summary,
-      `定档理由：${f.scoreReason}`,
+      `${score.provisional ? "语言反馈依据" : "定档理由"}：${f.scoreReason}`,
       `## 优先改进\n${f.priorities.map((v) => `${v.title}\n${v.reason}\n${v.action}`).join("\n\n")}`,
       `## 教学诊断（不计分）\n${f.diagnostics.map((d) => `${d.area}：${diagnosticLabels[d.status]}\n依据：${d.evidence}\n建议：${d.advice}`).join("\n\n")}`,
       f.alignment.length ? `## 原意核对\n${f.alignment.map((a) => `${a.source}\n作答：${a.student || "未找到对应表达"}\n${alignmentLabels[a.status]}：${a.explanation}\n建议：${a.suggestion}`).join("\n\n")}` : "",
       `## 逐句修改\n${revisionText(revisions)}`,
-      `## ${review.question.task === "translation" ? "我的译文" : "原文"}\n${review.input.essay}`,
+      submittedAnswer,
       `## 修改稿\n${revisionUnavailable ? revisionUnavailableMessage : f.improvedEssay}`,
       cultureReference ? `## 补充题参考译文（原创改编，译法不唯一）\n${cultureReference.referenceTranslation}` : "",
       f.advancedSuggestions?.length ? `## 表达进阶（学习建议）\n${f.advancedSuggestions.map((s) => `原表达：${s.original}\n建议表达：${s.replacement}\n${s.explanation}\n例句：${s.example}`).join("\n\n")}` : "",
@@ -118,8 +156,8 @@ export default function Report({
       `## 下次练习\n${f.exercises.map((e) => `${e.title}\n${e.instruction}`).join("\n\n")}`,
       `依据：${officialSource.title} PDF第15-16页\n${officialSource.url}`,
       "本报告由AI生成，仅供学习参考。15分原始分不换算为官方报道分。",
-    ].filter(Boolean).join("\n\n");
-    downloadText(text, "四六级写译-批改报告.md");
+    ] : [...heading, pending ? reviewProgress(review).title : failureMessage, submittedAnswer];
+    downloadText(text.filter(Boolean).join("\n\n"), "四六级写译-批改报告.md");
   }
   return (
     <div className="report-view">
@@ -130,7 +168,7 @@ export default function Report({
         </button>
         <button
           className="button secondary"
-          disabled={!f}
+          disabled={!f && !score.provisional}
           onClick={exportReport}
         >
           <DownloadSimple size={17} />
@@ -139,20 +177,23 @@ export default function Report({
       </div>
       <div className="page-intro compact">
         <h1>批改报告</h1>
+        {review.input.title && <p>练习标题 · {review.input.title}</p>}
         <p>
-          {review.input.title || review.question.name} ·{" "}
+          批改题目 · {questionTitle(review.question)} ·{" "}
           {new Date(review.createdAt).toLocaleString("zh-CN")}
         </p>
       </div>
-      {review.status === "processing" ? (
+      {pending ? (
         <div className="empty" role="status" aria-live="polite">
           <div className="loading-line" />
           <h2>{reviewProgress(review).title}</h2>
+          {provisionalSummary}
           <p>{reviewProgress(review).description}</p>
           {connectionNotice && <p>{connectionNotice}</p>}
         </div>
-      ) : !f ? (
+      ) : !f || review.status === "failed" ? (
         <div className="error-box" role="alert">
+          {provisionalSummary}
           {failureMessage || "未能生成有效报告。"}
           <button className="text-button" onClick={onRewrite}>
             回到正文重试
@@ -163,13 +204,13 @@ export default function Report({
         <>
           <section className="score-overview">
             <div className="score-hero">
-              <span>AI 整体参考分</span>
+              <span>{score.provisional ? "暂估分" : "AI 整体参考分"}</span>
               <div className="score-total">
-                <strong>{f.holisticScore ?? "未评"}</strong>
-                {f.holisticScore !== null && <span>/ 15</span>}
+                <strong>{score.value ?? "未评"}</strong>
+                {score.value !== null && <span>/ 15</span>}
               </div>
               <span className="tag">
-                {f.bandRange ? `${f.bandRange} 分档` : "仅语言与结构反馈"}
+                {!score.provisional && f.bandRange ? `${f.bandRange} 分档` : "仅语言与结构反馈"}
               </span>
               <span className="small">
                 {levelLabel(review.question.examType)} ·{" "}
@@ -182,9 +223,10 @@ export default function Report({
                   ? "原意传达得怎么样？"
                   : "这次表达，完成了什么？"}
               </h2>
+              {score.provisional && <p className="small muted">{provisionalNote}</p>}
               <p>{f.summary}</p>
               <div className="score-reason">
-                <b>定档依据</b>
+                <b>{score.provisional ? "语言反馈依据" : "定档依据"}</b>
                 <p>{f.scoreReason}</p>
               </div>
             </div>
@@ -203,7 +245,7 @@ export default function Report({
             <p className="small muted">本题为原创改编练习，参考译文供练后对照；准确、自然的其他译法同样可以接受。</p>
             <p lang="en">{cultureReference.referenceTranslation}</p>
           </details>}
-          {revisionUnavailable && <p className="small muted" role="status">{revisionUnavailableMessage}</p>}
+          {revisionUnavailable && <p className="small muted" role="status">{revisionUnavailableMessage} {connectionNotice}</p>}
           <div
             className="report-tabs segment"
             role="group"
@@ -291,7 +333,7 @@ export default function Report({
               <div className="between">
                 <h2>
                   {revisionUnavailable
-                    ? "完整修改稿暂未提供"
+                    ? revisionPending ? "正在重写完整修改稿" : "完整修改稿暂未提供"
                     : review.question.task === "translation"
                     ? "忠实原文，改善英文表达"
                     : "保留你的观点，改善表达"}
@@ -442,7 +484,7 @@ export default function Report({
           <div className="report-bottom">
             <p>带着这次的反馈，再试一次。</p>
             <button className="button primary" onClick={onRewrite}>
-              重新练习这道题
+              {score.provisional ? "回到正文重试" : "重新练习这道题"}
               <ArrowRight size={18} />
             </button>
           </div>

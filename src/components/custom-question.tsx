@@ -29,6 +29,7 @@ export default function CustomQuestionDialog({
   open,
   onOpenChange,
   seed,
+  keepAnswer = false,
   loggedIn,
   importerAvailable,
   onLogin,
@@ -37,6 +38,7 @@ export default function CustomQuestionDialog({
   open: boolean;
   onOpenChange: (value: boolean) => void;
   seed: Custom;
+  keepAnswer?: boolean;
   loggedIn: boolean;
   importerAvailable: boolean;
   onLogin: () => void;
@@ -163,7 +165,7 @@ export default function CustomQuestionDialog({
       open={open}
       onOpenChange={onOpenChange}
       title="上传或填写自己的题目"
-      description="先导入题面，核对识别结果，再开始练习。"
+      description={keepAnswer ? "输入或导入实际题干。使用这道题时会保留当前作答。" : "先导入题面，核对识别结果，再开始练习。"}
       wide
     >
       <form onSubmit={submit} className="form-stack custom-form">

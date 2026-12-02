@@ -309,12 +309,6 @@ async function route(request: Request, env: Env): Promise<Response> {
     if (wordCount(data.input.essay) < (translation ? 1 : 30))
       throw new HttpError(400, translation ? "请先填写已完成的英文译文；有漏译也可以提交评分。" : "请至少写 30 个英文单词再提交批改。");
     const config = providerConfig(env);
-    if (!config.configured)
-      throw new HttpError(
-        503,
-        "批改服务尚未配置，请联系网站管理员。",
-        "NOT_CONFIGURED",
-      );
     await rateLimit(env, `review:${user.id}`, 12, 10 * 60000);
     const { review, created } = await beginReview(
       env,
@@ -324,14 +318,24 @@ async function route(request: Request, env: Env): Promise<Response> {
       config.model,
       data.draftId,
     );
+    if (!config.configured) {
+      const saved = created
+        ? await finishReview(env, user.id, review.id, null, "批改服务暂不可用，已保留作答和暂估分。")
+        : review;
+      return json({ review: saved }, undefined, saved.status === "processing" ? 202 : 200);
+    }
+    if (env.AI_JOBS && review.recovery) return json({ review }, undefined, 202);
     if (env.AI_JOBS && review.status === "processing") {
       try {
         await env.AI_JOBS.enqueueReview(user.id, review.id);
       } catch (error) {
         // Admission failure preserves the submitted answer and releases the account's slot.
-        if (!env.AI_JOBS.reviewInfo(review.id))
-          await finishReview(env, user.id, review.id, null, error instanceof HttpError ? error.message : "批改任务暂时无法接收，作答已保留，请稍后重试。");
-        throw error;
+        if (!env.AI_JOBS.reviewInfo(review.id)) {
+          const saved = await finishReview(env, user.id, review.id, null, error instanceof HttpError ? error.message : "批改任务暂时无法接收，作答已保留，请稍后重试。");
+          const response = json({ review: saved });
+          if (error instanceof HttpError && error.retryAfterSeconds) response.headers.set("Retry-After", String(Math.max(1, Math.ceil(error.retryAfterSeconds))));
+          return response;
+        }
       }
       const saved = await getReview(env, user.id, review.id);
       return json({ review: saved }, undefined, saved.status === "processing" ? 202 : 200);
@@ -347,14 +351,14 @@ async function route(request: Request, env: Env): Promise<Response> {
         ),
       });
     } catch (error) {
-      await finishReview(
+      const saved = await finishReview(
         env,
         user.id,
         review.id,
         null,
         reviewFailureMessage(error),
       );
-      throw error;
+      return json({ review: saved });
     }
   }
   throw new HttpError(404, "接口不存在。");

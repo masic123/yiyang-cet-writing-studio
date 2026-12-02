@@ -161,8 +161,9 @@ export async function reconcileMembershipUsage(env: Env, owner?: string, now = D
   const db = await ensureMembership(env);
   const pending = (await db.prepare("SELECT request_key,review_id,created_at FROM membership_usage WHERE site=? AND status='reserved'" + (owner ? " AND user_id=?" : "") + " LIMIT 200").bind(...(owner ? [site(env), owner] : [site(env)])).all<{ request_key: string; review_id: string; created_at: number }>()).results;
   for (const usage of pending) {
-    const review = await env.DB.prepare("SELECT status FROM reviews WHERE id=?").bind(usage.review_id).first<{ status: string }>();
-    const status = review?.status === "completed" ? "completed" : review?.status === "failed" || (!review && usage.created_at < now - 120_000) ? "released" : null;
+    const review = await env.DB.prepare("SELECT status, EXISTS(SELECT 1 FROM review_recoveries WHERE review_id=reviews.id) AS recovering FROM reviews WHERE id=?")
+      .bind(usage.review_id).first<{ status: string; recovering: number }>();
+    const status = review?.status === "completed" ? "completed" : (review?.status === "failed" && !review.recovering) || (!review && usage.created_at < now - 120_000) ? "released" : null;
     if (status) await db.prepare("UPDATE membership_usage SET status=?,updated_at=? WHERE site=? AND request_key=? AND status='reserved'").bind(status, now, site(env), usage.request_key).run();
   }
 }

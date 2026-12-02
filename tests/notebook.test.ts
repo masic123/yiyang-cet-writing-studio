@@ -84,7 +84,7 @@ test("notebook migration preserves version-1 data, is repeatable, and keeps the 
     identity.sql.close();
     const upgraded = sqliteDatabase(file);
     assert.equal(upgraded.sql.prepare("SELECT email FROM users WHERE id='owner'").get()?.email, "old@example.test");
-    assert.deepEqual(upgraded.sql.prepare("SELECT version FROM app_migrations ORDER BY version").all().map(row => row.version), [1, 2, 3]);
+    assert.deepEqual(upgraded.sql.prepare("SELECT version FROM app_migrations ORDER BY version").all().map(row => row.version), [1, 2, 3, 4, 5]);
     upgraded.sql.close();
     const reopened = sqliteDatabase(file);
     assert.equal(reopened.sql.prepare("SELECT COUNT(*) AS n FROM notebook_items").get()?.n, 0);

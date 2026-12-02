@@ -49,8 +49,9 @@ async function receipt(db: D1Database, row: ReviewRow, awardedAt: string) {
       units = Math.round(score * 2);
     }
   } catch { /* Old malformed or unscored feedback cannot earn points. */ }
-  return db.prepare("INSERT OR IGNORE INTO leaderboard_receipts(review_id,user_id,fingerprint,points_units,awarded_at) VALUES(?,?,?,?,?)")
-    .bind(row.id, row.user_id, fingerprint, units, awardedAt);
+  return db.prepare(`INSERT OR IGNORE INTO leaderboard_receipts(review_id,user_id,fingerprint,points_units,awarded_at)
+    SELECT ?,?,?,?,? WHERE EXISTS(SELECT 1 FROM reviews WHERE id=? AND user_id=? AND status='completed')`)
+    .bind(row.id, row.user_id, fingerprint, units, awardedAt, row.id, row.user_id);
 }
 
 /** The receipt records every completed review; ranking credits only the first identical answer. */
@@ -61,14 +62,17 @@ export async function recordReviewPoints(env: Env, reviewId: string, now = new D
 }
 
 /** Commit the score and its completion timestamp together, including across Beijing midnight. */
-export async function finishReviewAccounting(env: Env, owner: string, id: string, feedback: object | null, error?: string, now = new Date()) {
-  const update = env.DB.prepare("UPDATE reviews SET status=?,feedback=?,error=? WHERE id=? AND user_id=? AND status='processing'")
+export async function finishReviewAccounting(env: Env, owner: string, id: string, feedback: object | null, error?: string, now = new Date(), recovering = false) {
+  const validState = recovering
+    ? "status='failed' AND EXISTS(SELECT 1 FROM review_recoveries WHERE review_id=reviews.id)"
+    : "status='processing'";
+  const update = env.DB.prepare(`UPDATE reviews SET status=?,feedback=?,error=? WHERE id=? AND user_id=? AND (${validState})`)
     .bind(feedback ? "completed" : "failed", feedback ? JSON.stringify(feedback) : null, error || null, id, owner);
   let award;
   if (feedback) {
     try {
       await ensureSchema(env.DB);
-      const row = await env.DB.prepare("SELECT id,user_id,input,question,feedback,created_at FROM reviews WHERE id=? AND user_id=? AND status='processing'").bind(id, owner).first<ReviewRow>();
+      const row = await env.DB.prepare(`SELECT id,user_id,input,question,feedback,created_at FROM reviews WHERE id=? AND user_id=? AND (${validState})`).bind(id, owner).first<ReviewRow>();
       if (row) award = await receipt(env.DB, { ...row, feedback: JSON.stringify(feedback) }, now.toISOString());
     } catch { console.warn("Leaderboard receipt deferred; review will still be saved."); }
   }

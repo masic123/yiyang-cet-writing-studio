@@ -24,6 +24,47 @@ test("a missing English phrase does not require an invented original or replacem
  const raw=audit();raw.original.findings.push({kind:"accuracy",severity:"major",originalId:"",replacement:"",requirementId:"r1",reason:"缺少教师节日期这一中文原文中的主要信息。"});
  const result=applyScoringAudit(raw,input,question,candidate());assert.equal(result.holisticScore,5);assert.equal(result.corrections.length,0);
 });
+test("an omitted source ID is recovered only from a unique exact quotation in the omission finding",()=>{
+ const raw=audit();
+ raw.original.findings.push({kind:"task",severity:"major",originalId:"",replacement:"",reason:"“学生向老师表达谢意”完全漏译，没有表达致谢信息。"});
+ const result=applyScoringAudit(raw,input,question,candidate());
+ assert.equal(result.scoringEvidence?.findings[0].requirement,"学生向老师表达谢意。");
+ assert.equal(result.alignment[2].status,"missing");
+ raw.original.findings[0].reason="译文缺少某项信息，但这里没有提供可定位的原文。";
+ assert.throws(()=>applyScoringAudit(raw,input,question,candidate()),/失分依据没有对应/);
+ raw.original.findings[0].reason="“教师节是九月十日”和“学生向老师表达谢意”都没有译出。";
+ assert.throws(()=>applyScoringAudit(raw,input,question,candidate()),/失分依据没有对应/);
+});
+test("an unavailable source ID gets a focused lookup and an independent semantic check before publishing", async () => {
+ const raw = audit();
+ raw.original.findings.push({ kind: "task", severity: "major", originalId: "", replacement: "", requirementId: "r999", reason: "译文遗漏了向老师致谢这一项真实信息。" });
+ let scoreCalls = 0;
+ let referenceCalls = 0;
+ let verifierSawReference = false;
+ const result = await assessEssay(input, question, { DEEPSEEK_API_KEY: "synthetic-only" }, undefined, async (_url, init) => {
+   const data = JSON.parse(JSON.parse(String(init?.body)).messages[1].content);
+   let output: unknown;
+   if (data.proposals) {
+     referenceCalls++;
+     assert.equal(data.proposals.length, 1);
+     assert.ok(!("holisticScore" in data) && !("targetScore" in data));
+     output = { references: [{ id: data.proposals[0].id, requirementId: "r2" }] };
+   } else if (data.claims) {
+     verifierSawReference = data.claims.some((claim: { finding?: { requirement?: string } }) => claim.finding?.requirement === "学生向老师表达谢意。");
+     output = { decisions: data.claims.map((claim: { id: string }) => ({ id: claim.id, verdict: "valid", reason: "对照合成作答核实，这项信息尚未译出。" })) };
+   } else if (data.answerA) {
+     scoreCalls++;
+     output = raw;
+   } else output = candidate();
+   return Response.json({ choices: [{ finish_reason: "stop", message: { content: JSON.stringify(output) } }] });
+ });
+ assert.equal(result.holisticScore, 5);
+ assert.equal(scoreCalls, 2);
+ assert.equal(referenceCalls, 1);
+ assert.ok(verifierSawReference);
+ assert.equal(result.alignment[2].status, "missing");
+ assert.equal(result.scoringEvidence?.findings[0].requirement, "学生向老师表达谢意。");
+});
 test("the complete review pipeline scores a short partial translation and verifies missing checks",async()=>{
  let claims=0;
  const result=await assessEssay(input,question,{DEEPSEEK_API_KEY:"synthetic-only"},undefined,async(_url,init)=>{
@@ -57,7 +98,9 @@ test("translation submission accepts fewer than thirty words while writing keeps
  const {sql,db}=sqliteDatabase(":memory:");t.after(()=>sql.close());
  const token="d".repeat(64);sql.prepare("INSERT INTO users(id,name,email,password,created_at) VALUES('a','A','a@example.test','!test','now')").run();sql.prepare("INSERT INTO sessions VALUES(?,?,?)").run(await digest(token),"a",Date.now()+86400_000);
  const submit=(value:EssayInput)=>worker.fetch(new Request("https://writing.example/api/reviews",{method:"POST",headers:{Origin:"https://writing.example",Cookie:"cet_session="+token,"Content-Type":"application/json"},body:JSON.stringify({input:value,requestKey:crypto.randomUUID()})}),{DB:db,ASSETS:{fetch:async()=>new Response("asset")}});
- const accepted=await submit(input);assert.equal(accepted.status,503);assert.equal((await accepted.json()).code,"NOT_CONFIGURED");
+ const accepted=await submit(input);assert.equal(accepted.status,200);
+ const review=(await accepted.json()).review;
+ assert.equal(review.status,"failed");assert.equal(review.feedback,null);assert.ok(Number.isInteger(review.provisionalScore));
  assert.equal((await submit({...input,essay:""})).status,400);
  assert.equal((await submit({...input,customQuestion:{...input.customQuestion!,task:"writing",sourceText:""}})).status,400);
 });

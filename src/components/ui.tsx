@@ -14,6 +14,7 @@ export function Modal({
   description,
   children,
   wide = false,
+  mobileSheet = false,
 }: {
   open: boolean;
   onOpenChange: (value: boolean) => void;
@@ -21,12 +22,13 @@ export function Modal({
   description?: string;
   children: React.ReactNode;
   wide?: boolean;
+  mobileSheet?: boolean;
 }) {
   return (
     <Dialog.Root open={open} onOpenChange={onOpenChange}>
       <Dialog.Portal>
         <Dialog.Overlay className="modal-overlay" />
-        <Dialog.Content className={`modal ${wide ? "modal-wide" : ""}`}>
+        <Dialog.Content className={`modal ${wide ? "modal-wide" : ""} ${mobileSheet ? "modal-mobile-sheet" : ""}`}>
           <div className="modal-heading">
             <Dialog.Title>{title}</Dialog.Title>
             <Dialog.Close className="icon-button" aria-label="关闭窗口">

@@ -75,6 +75,7 @@ export type Feedback = {
   targetCoaching?: import("./target-coaching-types").TargetCoaching;
   assessmentVersion?: string;
   assessmentFingerprint?: string;
+  revisionRetry?: { nextAt: number; attempt: number };
   revisionAssessment?: {
     status: "checked" | "needs_work" | "unverified";
     holisticScore: number | null;
@@ -141,6 +142,8 @@ export type Feedback = {
 };
 export type Review = {
   queue?: import("./ai-jobs").ReviewQueueInfo;
+  recovery?: { attempt: number; reason?: "provider_balance" };
+  provisionalScore?: number;
   id: string;
   draftId: string | null;
   status: "processing" | "completed" | "failed";
@@ -182,10 +185,26 @@ export type OfficialSamples = {
 export const wordCount = (text: string) =>
   text.match(/[A-Za-z0-9]+(?:['’\-][A-Za-z0-9]+)*/g)?.length || 0;
 export const prescribedFirstSentence = (q: Question) =>
-  q.stem.match(/begins with the sentence\s*["“]([^"”]+)["”]/i)?.[1] || "";
-export const assessedWordCount = (essay: string, q: Question) => {
+  q.stem.match(/\bbegins?\s+with\s+the\s+sentence\s*["“]([^"”]+)["”]/i)?.[1] || "";
+export function matchedPrescribedOpening(essay: string, q: Question) {
   const given = prescribedFirstSentence(q);
-  const body = /not including the sentence given/i.test(q.stem) && given && essay.trimStart().startsWith(given) ? essay.trimStart().slice(given.length) : essay;
+  if (!given) return "";
+  const tokens = (text: string) => text.matchAll(/[,.;:!?，．；：！？]|[^\s,.;:!?，．；：！？]+/g);
+  const printable = (token: string) => token.replace(/[‘’＇]/g, "'").replace(/[“”＂]/g, '"')
+    .replace(/[，．；：！？]/g, mark => String.fromCharCode(mark.charCodeAt(0) - 0xfee0));
+  const answer = essay.trimStart();
+  const actual = tokens(answer);
+  let end = 0;
+  for (const [expected] of tokens(given)) {
+    const token = actual.next().value;
+    if (!token || printable(token[0]) !== printable(expected)) return "";
+    end = token.index + token[0].length;
+  }
+  return answer.slice(0, end);
+}
+export const assessedWordCount = (essay: string, q: Question) => {
+  const given = /not including the sentence given/i.test(q.stem) ? matchedPrescribedOpening(essay, q) : "";
+  const body = given ? essay.trimStart().slice(given.length) : essay;
   return wordCount(body);
 };
 export const levelLabel = (level: ExamLevel) =>

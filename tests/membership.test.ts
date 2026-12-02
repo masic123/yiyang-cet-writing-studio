@@ -102,11 +102,15 @@ test("failed reviews restore the allowance and completed requests remain idempot
   assert.equal((await membershipStatus(f.env, "learner", now)).account!.dailyRemaining, 0);
 });
 
-test("reconciliation repairs crashes after saving a report and releases orphaned reservations", async t => {
+test("reconciliation preserves pending recovery and releases orphaned reservations", async t => {
   const f = fixture(t); f.user("learner"); const review = key();
   await reserveMembershipReview(f.env, "learner", key(), review, now);
-  f.a.sql.prepare("INSERT INTO reviews(id,user_id,input,question,status,model,refs,request_key,created_at) VALUES(?,?,'{}','{}','completed','test','[]',?,?)").run(review,"learner",key(),new Date(now).toISOString());
+  f.a.sql.prepare("INSERT INTO reviews(id,user_id,input,question,status,model,refs,request_key,created_at) VALUES(?,?,'{}','{}','failed','test','[]',?,?)").run(review,"learner",key(),new Date(now).toISOString());
+  f.a.sql.prepare("INSERT INTO review_recoveries(review_id,attempt,next_at) VALUES(?,1,?)").run(review, now + 120000);
   await reconcileMembershipUsage(f.env, "learner", now + 1000);
+  assert.equal(f.identity.sql.prepare("SELECT status FROM membership_usage WHERE review_id=?").get(review)!.status, "reserved");
+  f.a.sql.prepare("UPDATE reviews SET status='completed' WHERE id=?").run(review);
+  await reconcileMembershipUsage(f.env, "learner", now + 121000);
   assert.equal(f.identity.sql.prepare("SELECT status FROM membership_usage WHERE review_id=?").get(review)!.status, "completed");
   const orphan = key(); await reserveMembershipReview(f.other, "learner", key(), orphan, now + DAY);
   await reconcileMembershipUsage(f.other, "learner", now + DAY + 121000);

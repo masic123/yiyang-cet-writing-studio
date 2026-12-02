@@ -1,6 +1,7 @@
 import { membershipReviewMode, reserveMembershipReview, finishMembershipReview, reconcileMembershipUsage } from "./membership";
-import { HttpError } from "../src/lib/http";
+import { HttpError, reviewBalanceFailure } from "../src/lib/http";
 import { referencesFor, resolveQuestion } from "../src/lib/content";
+import { provisionalReviewScore } from "../src/lib/provisional-review-score";
 import { wordCount } from "../src/lib/types";
 import type { Draft, EssayInput, Feedback, Review } from "../src/lib/types";
 import type { Env } from "./types";
@@ -20,7 +21,7 @@ function orderedDraftValue(value: unknown): unknown {
     return Object.fromEntries(Object.entries(value).sort(([a], [b]) => a.localeCompare(b)).map(([key, item]) => [key, orderedDraftValue(item)]));
   return value;
 }
-function sameDraftInput(saved: unknown, input: EssayInput): boolean {
+function sameDraftInput(saved: unknown, input: unknown): boolean {
   try {
     return JSON.stringify(orderedDraftValue(JSON.parse(String(saved)))) === JSON.stringify(orderedDraftValue(input));
   } catch { return false; }
@@ -28,12 +29,16 @@ function sameDraftInput(saved: unknown, input: EssayInput): boolean {
 const reviewFrom = (r: Row): Review => ({
   id: String(r.id),
   draftId: r.draft_id ? String(r.draft_id) : null,
-  status: r.status as Review["status"],
+  status: Number(r.recovery_attempt) > 0 ? "processing" : r.status as Review["status"],
+  ...(Number(r.recovery_attempt) > 0 ? { recovery: {
+    attempt: Number(r.recovery_attempt),
+    ...(r.error === reviewBalanceFailure ? { reason: "provider_balance" as const } : {}),
+  } } : {}),
   createdAt: String(r.created_at),
   input: JSON.parse(String(r.input)),
   question: JSON.parse(String(r.question)),
   feedback: r.feedback ? JSON.parse(String(r.feedback)) : null,
-  error: r.error ? String(r.error) : null,
+  error: r.error && !(Number(r.recovery_attempt) > 0) ? String(r.error) : null,
   model: String(r.model),
   references: JSON.parse(String(r.refs)),
 });
@@ -130,13 +135,16 @@ export async function expireReviews(env: Env, owner: string) {
 }
 function queuedReview(env: Env, row: Row): Review {
   const review = reviewFrom(row);
-  const queue = review.status === "processing" ? env.AI_JOBS?.reviewInfo(review.id) : undefined;
+  if (typeof review.feedback?.holisticScore !== "number") {
+    review.provisionalScore = provisionalReviewScore(review.input, review.question);
+  }
+  const queue = review.status === "processing" && !review.recovery ? env.AI_JOBS?.reviewInfo(review.id) : undefined;
   return queue ? { ...review, queue } : review;
 }
 
 export async function getReview(env: Env, owner: string, id: string) {
   const row = await env.DB.prepare(
-    "SELECT * FROM reviews WHERE id=? AND user_id=?",
+    "SELECT r.*, c.attempt AS recovery_attempt FROM reviews r LEFT JOIN review_recoveries c ON c.review_id=r.id AND r.status='failed' WHERE r.id=? AND r.user_id=?",
   )
     .bind(id, owner)
     .first<Row>();
@@ -147,7 +155,7 @@ export async function listReviews(env: Env, owner: string) {
   await expireReviews(env, owner);
   return (
     await env.DB.prepare(
-      "SELECT * FROM reviews WHERE user_id=? ORDER BY created_at DESC LIMIT 100",
+      "SELECT r.*, c.attempt AS recovery_attempt FROM reviews r LEFT JOIN review_recoveries c ON c.review_id=r.id AND r.status='failed' WHERE r.user_id=? ORDER BY r.created_at DESC LIMIT 100",
     )
       .bind(owner)
       .all<Row>()
@@ -167,7 +175,17 @@ export async function beginReview(
   )
     .bind(owner, requestKey)
     .first<Row>();
-  if (existing) return { review: queuedReview(env, existing), created: false };
+  if (existing) return { review: await getReview(env, owner, String(existing.id)), created: false };
+  if (env.AI_JOBS) {
+    const pending = (await env.DB.prepare("SELECT r.*, c.attempt AS recovery_attempt FROM review_recoveries c JOIN reviews r ON r.id=c.review_id WHERE r.user_id=? AND r.status='failed' ORDER BY r.created_at DESC")
+      .bind(owner).all<Row>()).results;
+    const recovered = pending.find(row => {
+      const saved = JSON.parse(String(row.input)) as EssayInput;
+      return saved.questionId === input.questionId && saved.essay.trim() === input.essay.trim()
+        && sameDraftInput(JSON.stringify(saved.customQuestion ?? null), input.customQuestion ?? null);
+    });
+    if (recovered) return { review: queuedReview(env, recovered), created: false };
+  }
   if (
     draftId &&
     !(await env.DB.prepare("SELECT id FROM drafts WHERE id=? AND user_id=?")
@@ -233,7 +251,7 @@ export async function beginReview(
       .run();
   } catch {
     const duplicate = await env.DB.prepare(
-      "SELECT * FROM reviews WHERE user_id=? AND request_key=?",
+    "SELECT * FROM reviews WHERE user_id=? AND request_key=?",
     )
       .bind(owner, requestKey)
       .first<Row>();
@@ -249,8 +267,19 @@ export async function finishReview(
   id: string,
   feedback: Feedback | null,
   error?: string,
+  options: { recoverAt?: number; recovering?: boolean } = {},
 ) {
-  await finishReviewAccounting(env, owner, id, feedback, error);
+  if (options.recoverAt !== undefined && !feedback) {
+    await env.DB.batch([
+      env.DB.prepare("INSERT OR IGNORE INTO review_recoveries(review_id,attempt,next_at) SELECT id,1,? FROM reviews WHERE id=? AND user_id=? AND status='processing'")
+        .bind(options.recoverAt, id, owner),
+      env.DB.prepare("UPDATE reviews SET status='failed',error=?,feedback=NULL WHERE id=? AND user_id=? AND status='processing'").bind(error ?? null, id, owner),
+    ]);
+  } else {
+    await finishReviewAccounting(env, owner, id, feedback, error, new Date(), options.recovering);
+    if (options.recovering) await env.DB.prepare("DELETE FROM review_recoveries WHERE review_id=? AND EXISTS(SELECT 1 FROM reviews WHERE id=? AND user_id=? AND status='completed')")
+      .bind(id, id, owner).run();
+  }
   try {
     const saved = await getReview(env, owner, id);
     if (saved.status !== "processing") await finishMembershipReview(env, owner, id, saved.status === "completed");

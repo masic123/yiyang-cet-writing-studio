@@ -9,10 +9,13 @@ export class HttpError extends Error {
     super(message);
   }
 }
+export const scoringReviewFailure = "本次评分复核未完成，草稿已保留，请稍后重试。";
+export const reviewBalanceFailure = "批改服务余额不足，请联系管理员。";
+export const reviewBalanceRetrySeconds = 120;
 export function reviewFailureMessage(error: unknown): string {
   if (error instanceof HttpError)
     return error.code === "SCORING_INCONSISTENT"
-      ? "本次评分复核未完成，草稿已保留，请稍后重试。"
+      ? scoringReviewFailure
       : error.message;
   return "本次批改失败，草稿已保留，请稍后重试。";
 }

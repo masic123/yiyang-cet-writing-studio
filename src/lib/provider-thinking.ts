@@ -11,7 +11,6 @@ export function thinkingOptions(env: { DEEPSEEK_BASE_URL?: string }, enabled: bo
   return usesRelay(env) ? { thinking, reasoning_effort: enabled ? "high" : "none" } : { thinking };
 }
 
-/** The relay's streaming route avoids its intermittent empty JSON replies. */
-export function streamOptions(env: { DEEPSEEK_BASE_URL?: string }) {
-  return usesRelay(env) ? { stream: true, stream_options: { include_usage: true } } : {};
+export function streamOptions(env: { DEEPSEEK_BASE_URL?: string; DEEPSEEK_STREAM?: string }) {
+  return usesRelay(env) || env.DEEPSEEK_STREAM === "true" ? { stream: true, stream_options: { include_usage: true } } : {};
 }

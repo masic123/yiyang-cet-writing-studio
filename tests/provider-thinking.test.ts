@@ -12,6 +12,9 @@ test("relay uses complete streaming while other providers retain JSON requests",
     stream: true, stream_options: { include_usage: true },
   });
   assert.deepEqual(streamOptions({}), {});
+  assert.deepEqual(streamOptions({ DEEPSEEK_BASE_URL: "https://api.deepseek.com", DEEPSEEK_STREAM: "true" }), {
+    stream: true, stream_options: { include_usage: true },
+  });
   assert.deepEqual(streamOptions({ DEEPSEEK_BASE_URL: "https://hgapi.dieqiyun.top.example/v1" }), {});
 });
 test("relay independent scoring retains high reasoning", () => {
